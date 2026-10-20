@@ -52,6 +52,38 @@ def _split_dois(dois: str) -> list[str]:
     return [d for d in re.split(r"[\s,]+", dois.strip()) if d]
 
 
+def vibe_mcp_add_command(remote_url: str = "") -> list[str]:
+    """The `vibe mcp add` command that registers this server in Mistral Vibe.
+
+    Without ``remote_url`` it registers a local stdio server via uvx; with one it
+    registers the streamable-http endpoint for the remote-only hosts.
+    """
+    if remote_url:
+        return [
+            "vibe",
+            "mcp",
+            "add",
+            "scihub",
+            "--url",
+            remote_url,
+            "--transport",
+            "streamable-http",
+        ]
+    return [
+        "vibe",
+        "mcp",
+        "add",
+        "scihub",
+        "--transport",
+        "stdio",
+        "--command",
+        "uvx",
+        "--arg=--from",
+        "--arg=scihub-cli[mcp] @ git+https://github.com/elissoncardoso1/scihub-cli.git",
+        "--arg=scihub-mcp",
+    ]
+
+
 @mcp.tool()
 def extrair_dois_csv(csv_path: str, doi_col: str = "DOI") -> str:
     """Extract DOIs from a Scopus-style CSV export (handles quoted cells with long abstracts)."""

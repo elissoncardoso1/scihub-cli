@@ -30,7 +30,7 @@
 - 下载进度报告
 - **基于元数据的文件名**: 自动命名为 `[年份] - [标题].pdf` 便于整理
 - **MCP 服务器**: `scihub-mcp` 把批量下载管线暴露成 4 个工具，供任何 MCP 宿主调用
-  （Claude Desktop、Cursor、Codex、ChatGPT 等），支持 stdio 与 streamable-http —— 见
+  （Claude Desktop、Cursor、Codex、ChatGPT、Mistral Vibe 等），支持 stdio 与 streamable-http —— 见
   [`docs/mcp-server.md`](docs/mcp-server.md)
 - **真实浏览器兜底**: `scihub-fallback` 通过系统 Chrome 重试未收录/较新的 DOI，
   用持久化配置文件应对挑战页
@@ -39,11 +39,15 @@
 
 ### v0.7.1
 
+- 新增 Mistral Vibe 支持：`vibe mcp add scihub --transport stdio --command uvx ...` 可在本地注册
+  服务器，`scihub-cli skill install --target mistral-vibe` 可把内置 Skill 安装到 `~/.vibe/skills/`
 - 新增 Streamable HTTP 传输（`--transport streamable-http` / `MCP_TRANSPORT`），让仅支持远程的宿主
   （ChatGPT 开发者模式、Claude.ai 连接器）也能使用同一套工具；监听地址可通过 `--host/--port`
   （或 `MCP_HOST`/`MCP_PORT`）配置
 - 针对严格的 JSON-Schema 宿主（OpenAI/Gemini）加固工具 schema：去掉 `verificar` 参数的 `anyOf`
   联合类型，并增加禁止 schema 令牌的可移植性守卫测试
+- DOI 列表改为纯文本参数：把调用当作自由格式 JSON 转发的宿主会把数组包成 `{"item": [...]}`，
+  并在工具执行前就拒绝它
 - 修复 `--only-scihub` 路由：按年份路由此前会把 2021+ 的 DOI 丢掉 Sci-Hub 源，导致一次镜像都
   没尝试就瞬间失败；单源运行现在直接路由到 Sci-Hub
 
@@ -163,11 +167,12 @@ uv tool install git+https://github.com/Oxidane-bot/scihub-cli.git
 scihub-cli skill install
 ```
 
-默认目标为 Codex、Claude Code、Gemini CLI、GitHub Copilot、OpenClaw 和 OpenCode。可以指定目标，或覆盖已安装的 Skill：
+默认目标为 Codex、Claude Code、Gemini CLI、GitHub Copilot、OpenClaw、OpenCode 和 Mistral Vibe。可以指定目标，或覆盖已安装的 Skill：
 
 ```
 scihub-cli skill install --target copilot,openclaw,opencode
 scihub-cli skill install --target gemini-cli --force
+scihub-cli skill install --target mistral-vibe
 ```
 
 Skill 会指导 Agent 准备批量输入、调用下载器和核验结果；它不配置 MCP 服务。Cursor 的公开定制规范目前是 Rules/Commands，而非用户级 `SKILL.md` 目录，因此不伪装成原生 Skill 目标。
@@ -481,6 +486,17 @@ args = ["--from", "scihub-cli[mcp] @ git+https://github.com/elissoncardoso1/scih
 # Claude Code
 claude mcp add scihub -- uvx --from "scihub-cli[mcp] @ git+https://github.com/elissoncardoso1/scihub-cli.git" scihub-mcp
 ```
+
+```bash
+# Mistral Vibe（本地 stdio 服务器）
+vibe mcp add scihub --transport stdio --command uvx \
+  --arg=--from \
+  --arg="scihub-cli[mcp] @ git+https://github.com/elissoncardoso1/scihub-cli.git" \
+  --arg=scihub-mcp
+```
+
+Mistral Work 和 AI Studio 只接受**远程**服务器，需要 streamable-http 端点
+（`vibe mcp add scihub --url https://your-host/mcp --transport streamable-http`），并在前面加 TLS 代理。
 
 ChatGPT 与 Claude.ai 只接受**远程**服务器：运行 `scihub-mcp --transport streamable-http`，前面加 TLS 代理，然后把 HTTPS 的 `/mcp` URL 交给宿主。
 

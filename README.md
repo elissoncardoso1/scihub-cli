@@ -30,7 +30,7 @@ A command-line tool for batch downloading academic papers with multi-source supp
 - Progress reporting
 - **Metadata-based Filenames**: Automatically names files as `[YYYY] - [Title].pdf` for easy organization
 - **MCP Server**: `scihub-mcp` exposes the batch pipeline as four tool calls for any MCP host
-  (Claude Desktop, Cursor, Codex, ChatGPT, …) over stdio or streamable-http — see
+  (Claude Desktop, Cursor, Codex, ChatGPT, Mistral Vibe, …) over stdio or streamable-http — see
   [`docs/mcp-server.md`](docs/mcp-server.md)
 - **Real-Browser Fallback**: `scihub-fallback` retries unindexed/recent DOIs through the system
   Chrome, solving challenge-gated pages with a persistent profile
@@ -39,11 +39,16 @@ A command-line tool for batch downloading academic papers with multi-source supp
 
 ### v0.7.1
 
+- Added Mistral Vibe support: `vibe mcp add scihub --transport stdio --command uvx ...` registers the
+  server locally, and `scihub-cli skill install --target mistral-vibe` installs the bundled Skill
+  into `~/.vibe/skills/`
 - Added the Streamable HTTP transport (`--transport streamable-http` / `MCP_TRANSPORT`) so
   remote-only hosts (ChatGPT developer mode, Claude.ai connectors) can use the same tools;
   the bind is configurable via `--host/--port` (or `MCP_HOST`/`MCP_PORT`)
 - Hardened tool schemas for strict JSON-Schema hosts (OpenAI/Gemini): dropped the `anyOf` union
   on the `verificar` parameter, and added a portability guard test for banned schema tokens
+- Made the DOI list a plain-text parameter: hosts that relay a call as free-form JSON wrap a
+  JSON array in `{"item": [...]}`, which the host rejects before the tool runs
 - Fixed `--only-scihub` routing: the year-based router dropped the Sci-Hub source for 2021+ DOIs,
   failing instantly without a single mirror attempt; single-source runs now route straight to it
 
@@ -170,12 +175,13 @@ After installing the CLI, install its bundled Skill into all supported user-leve
 scihub-cli skill install
 ```
 
-The default targets are Codex, Claude Code, Gemini CLI, GitHub Copilot, OpenClaw, and OpenCode.
-Select targets explicitly (or replace an existing Skill) when needed:
+The default targets are Codex, Claude Code, Gemini CLI, GitHub Copilot, OpenClaw, OpenCode, and
+Mistral Vibe. Select targets explicitly (or replace an existing Skill) when needed:
 
 ```bash
 scihub-cli skill install --target copilot,openclaw,opencode
 scihub-cli skill install --target gemini-cli --force
+scihub-cli skill install --target mistral-vibe
 ```
 
 The Skill tells an agent how to prepare batch inputs, run the downloader, and verify results. It
@@ -264,6 +270,18 @@ args = ["--from", "scihub-cli[mcp] @ git+https://github.com/elissoncardoso1/scih
 # Claude Code
 claude mcp add scihub -- uvx --from "scihub-cli[mcp] @ git+https://github.com/elissoncardoso1/scihub-cli.git" scihub-mcp
 ```
+
+```bash
+# Mistral Vibe (local stdio server)
+vibe mcp add scihub --transport stdio --command uvx \
+  --arg=--from \
+  --arg="scihub-cli[mcp] @ git+https://github.com/elissoncardoso1/scihub-cli.git" \
+  --arg=scihub-mcp
+```
+
+Mistral Work and AI Studio accept only a **remote** server, so they need the streamable-http
+endpoint (`vibe mcp add scihub --url https://your-host/mcp --transport streamable-http`) and a TLS
+proxy in front of it.
 
 ChatGPT and Claude.ai accept only a **remote** server: run `scihub-mcp --transport streamable-http`
 behind a TLS proxy and give the host its HTTPS `/mcp` URL.

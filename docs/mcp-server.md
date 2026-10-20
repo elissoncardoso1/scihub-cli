@@ -171,6 +171,27 @@ args = ["--from", "scihub-cli[mcp] @ git+https://github.com/elissoncardoso1/scih
 claude mcp add scihub -- uvx --from "scihub-cli[mcp] @ git+https://github.com/elissoncardoso1/scihub-cli.git" scihub-mcp
 ```
 
+```bash
+# Mistral Vibe: registra servidor stdio local em ~/.vibe/config.toml
+vibe mcp add scihub --transport stdio --command uvx \
+  --arg=--from \
+  --arg="scihub-cli[mcp] @ git+https://github.com/elissoncardoso1/scihub-cli.git" \
+  --arg=scihub-mcp
+```
+
+```toml
+# Equivalente manual no ~/.vibe/config.toml
+[[mcp_servers]]
+name = "scihub"
+transport = "stdio"
+command = "uvx"
+args = ["--from", "scihub-cli[mcp] @ git+https://github.com/elissoncardoso1/scihub-cli.git", "scihub-mcp"]
+```
+
+Mistral Work e AI Studio aceitam apenas servidor **remoto**: use o endpoint
+streamable-http (`vibe mcp add scihub --url https://seu-host/mcp --transport
+streamable-http`) atrás de um proxy TLS.
+
 ChatGPT e Claude.ai aceitam apenas servidor **remoto**: rode
 `scihub-mcp --transport streamable-http` atrás de um proxy TLS e informe ao
 host a URL HTTPS do `/mcp`.

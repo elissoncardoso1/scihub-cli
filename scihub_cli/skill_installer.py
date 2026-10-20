@@ -10,7 +10,15 @@ from importlib.resources import files
 from pathlib import Path
 
 SKILL_NAME = "scihub-cli"
-DEFAULT_TARGETS = ("codex", "claude-code", "gemini-cli", "copilot", "openclaw", "opencode")
+DEFAULT_TARGETS = (
+    "codex",
+    "claude-code",
+    "gemini-cli",
+    "copilot",
+    "openclaw",
+    "opencode",
+    "mistral-vibe",
+)
 SUPPORTED_TARGETS = DEFAULT_TARGETS
 
 
@@ -23,6 +31,7 @@ def target_paths() -> dict[str, Path]:
     codex_home = Path(os.environ.get("CODEX_HOME", _home() / ".codex"))
     claude_home = Path(os.environ.get("CLAUDE_CONFIG_DIR", _home() / ".claude"))
     gemini_home = Path(os.environ.get("GEMINI_HOME", _home() / ".gemini"))
+    vibe_home = Path(os.environ.get("VIBE_HOME", _home() / ".vibe"))
     return {
         "codex": codex_home / "skills" / SKILL_NAME,
         "claude-code": claude_home / "skills" / SKILL_NAME,
@@ -30,6 +39,7 @@ def target_paths() -> dict[str, Path]:
         "openclaw": _home() / ".openclaw" / "skills" / SKILL_NAME,
         "opencode": _home() / ".config" / "opencode" / "skills" / SKILL_NAME,
         "gemini-cli": gemini_home / "skills" / SKILL_NAME,
+        "mistral-vibe": vibe_home / "skills" / SKILL_NAME,
     }
 
 
@@ -85,8 +95,8 @@ def main(argv: list[str] | None = None) -> int:
         action="append",
         metavar="TARGET",
         help=(
-            "all (default), codex, claude-code, gemini-cli, copilot, openclaw, or opencode; "
-            "repeat or use commas"
+            "all (default), codex, claude-code, gemini-cli, copilot, openclaw, opencode, "
+            "mistral-vibe; repeat or use commas"
         ),
     )
     install.add_argument("--force", action="store_true", help="Replace an existing Skill")
