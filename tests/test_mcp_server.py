@@ -1,5 +1,7 @@
 """MCP server + browser-fallback guard tests."""
 
+import asyncio
+
 import pytest
 
 
@@ -42,6 +44,13 @@ class TestFallbackGuard:
         assert not vincula(self.DOI, "https://exemplo.invalid/x.pdf", texto=self.WRONG_TEXT)
 
 
+def _schemas():
+    pytest.importorskip("mcp")
+    from scihub_cli.mcp_server import mcp
+
+    return {t.name: t.inputSchema for t in asyncio.run(mcp.list_tools())}
+
+
 class TestMcpServer:
     def test_tools_registered(self):
         pytest.importorskip("mcp")
@@ -68,3 +77,47 @@ class TestMcpServer:
             blob = str(schema)
             for banned in ("anyOf", "oneOf", "$ref", "patternProperties"):
                 assert banned not in blob, f"{tool.name} uses {banned}"
+
+    @pytest.mark.parametrize("tool", ["baixar_batch", "fallback_navegador", "verificar"])
+    def test_doi_parameter_is_a_plain_string(self, tool):
+        """A JSON array of DOIs does not survive the trip through an MCP host.
+
+        Hosts that relay the call as free-form JSON wrap the array as
+        ``{"item": [...]}`` and reject it before the tool runs, so the DOI
+        list is accepted as text instead.
+        """
+        schema = _schemas()[tool]
+        doi_param = schema["properties"]["dois"]
+        assert doi_param["type"] == "string", f"{tool}.dois must be a string"
+
+    def test_dois_are_split_from_free_text(self):
+        from scihub_cli.mcp_server import _split_dois
+
+        assert _split_dois("10.1002/da.22788\n10.1007/s00737-015-0512-5") == [
+            "10.1002/da.22788",
+            "10.1007/s00737-015-0512-5",
+        ]
+        assert _split_dois("10.1002/da.22788, 10.1007/s00737-015-0512-5") == [
+            "10.1002/da.22788",
+            "10.1007/s00737-015-0512-5",
+        ]
+        assert _split_dois("") == []
+
+    def test_baixar_batch_writes_one_doi_per_line(self, tmp_path, monkeypatch):
+        """The CLI reads a file with one DOI per line; that is what the tool must produce."""
+        from scihub_cli import mcp_server
+
+        written = {}
+
+        def fake_run(args, timeout):
+            written["doifile"] = args[-1]
+            return {"exit_code": 0, "output": "", "stderr_tail": ""}
+
+        monkeypatch.setattr(mcp_server, "_run", fake_run)
+        mcp_server.baixar_batch(
+            dois="10.1002/da.22788\n10.1007/s00737-015-0512-5",
+            outdir=str(tmp_path / "out"),
+        )
+
+        with open(written["doifile"]) as f:
+            assert f.read().split() == ["10.1002/da.22788", "10.1007/s00737-015-0512-5"]

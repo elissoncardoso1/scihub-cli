@@ -78,6 +78,10 @@ são reportadas, nunca descartadas em silêncio.
 
 ### `baixar_batch(dois, outdir, only_scihub=true, timeout_s=1200)`
 
+`dois` é texto simples: um DOI por linha, ou separados por vírgula/espaço.
+É texto (e não lista) porque hosts MCP que repassam a chamada como JSON livre
+embrulham o array em `{"item": [...]}` e o rejeitam antes da execução.
+
 Executa o downloader. Por padrão `only_scihub=true` restringe a cadeia de
 fontes ao Sci-Hub (rápido). `only_scihub=false` ativa a cadeia completa de
 acesso aberto (OpenAlex, Europe PMC, Unpaywall, arXiv…), que custa 60–90s por
@@ -85,13 +89,18 @@ DOI. Retorna o final do log e o caminho de `download-report.json`.
 
 ### `fallback_navegador(dois, outdir, timeout_s=1800)`
 
+`dois` é texto simples: um DOI por linha, ou separados por vírgula/espaço.
+
 Para o que o CLI não obtém, abre mirror/Sci-Net/publisher no Chrome do sistema
 (perfil persistente em `~/.scihub-cli/browser-profile`), resolve páginas
 protegidas por desafio (ALTCHA/Cloudflare) e — antes de gravar qualquer arquivo
 — **vincula o PDF ao DOI pedido** (guarda contra o mirror devolver outro
 artigo). Requer `[browser]`.
 
-### `verificar(outdir, dois=[])`
+### `verificar(outdir, dois="")`
+
+`dois` é texto simples: um DOI por linha, ou separados por vírgula/espaço.
+Vazio deriva a lista dos nomes de arquivo em `outdir`.
 
 Abre cada PDF com PyMuPDF e confere se o DOI aparece nas duas primeiras páginas.
 Devolve a contabilidade final:

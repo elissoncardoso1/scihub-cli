@@ -224,6 +224,10 @@ Point an MCP host at it, e.g. Claude Desktop `claude_desktop_config.json` or any
 | `fallback_navegador` | Real-browser retry for DOIs the CLI could not find (needs `[browser]`) |
 | `verificar` | Map downloaded PDFs back to DOIs (DOI check on the first 2 pages) |
 
+The `dois` parameter is plain text (one DOI per line, or comma/space separated) rather than a
+JSON array: hosts that relay the call as free-form JSON wrap the array in `{"item": [...]}`
+and reject it before the tool runs.
+
 The standalone CLI (`scihub-fallback`) runs the same browser fallback outside MCP hosts:
 `scihub-fallback <list.txt> -o <dir>`.
 

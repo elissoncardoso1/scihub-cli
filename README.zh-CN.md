@@ -448,6 +448,9 @@ scihub-mcp                             # stdio MCP 服务器
 | `fallback_navegador` | CLI 找不到的 DOI 用真实浏览器重试（需要 `[browser]`） |
 | `verificar` | 把已下载 PDF 映射回 DOI（检查前两页 DOI 字样） |
 
+`dois` 参数是纯文本（每行一个 DOI，或用逗号/空格分隔），而不是 JSON 数组：把调用当作
+自由格式 JSON 转发的宿主会把数组包成 `{"item": [...]}`，并在工具执行前就拒绝它。
+
 独立的 `scihub-fallback <list.txt> -o <dir>` 可在 MCP 宿主之外直接运行同样的浏览器兜底。
 
 **两种传输，同一套工具。** `scihub-mcp` 默认走 `stdio`（所有代码/桌面宿主都用它）。加 `--transport streamable-http`（或 `MCP_TRANSPORT=streamable-http`）即可用 HTTP 提供同一服务，供仅支持远程的宿主使用——ChatGPT（开发者模式）与 Claude.ai 连接器。默认监听 `127.0.0.1:8000`、路径 `/mcp`；用 `--host/--port`（或 `MCP_HOST`/`MCP_PORT`，如 `--host 0.0.0.0` 对外暴露）修改；对外部署需在前面加 TLS 反向代理。

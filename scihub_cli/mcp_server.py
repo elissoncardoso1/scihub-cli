@@ -18,6 +18,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -46,6 +47,11 @@ def _mcp_extra_missing() -> dict:
     }
 
 
+def _split_dois(dois: str) -> list[str]:
+    """Split a DOI list from free text (one per line, comma- or space-separated)."""
+    return [d for d in re.split(r"[\s,]+", dois.strip()) if d]
+
+
 @mcp.tool()
 def extrair_dois_csv(csv_path: str, doi_col: str = "DOI") -> str:
     """Extract DOIs from a Scopus-style CSV export (handles quoted cells with long abstracts)."""
@@ -63,14 +69,15 @@ def extrair_dois_csv(csv_path: str, doi_col: str = "DOI") -> str:
 
 
 @mcp.tool()
-def baixar_batch(
-    dois: list[str], outdir: str, only_scihub: bool = True, timeout_s: int = 1200
-) -> str:
-    """Run the scihub-cli batch downloader. only_scihub=False enables the full OA chain (slow, 60-90s per DOI)."""
+def baixar_batch(dois: str, outdir: str, only_scihub: bool = True, timeout_s: int = 1200) -> str:
+    """Run the scihub-cli batch downloader. only_scihub=False enables the full OA chain (slow, 60-90s per DOI).
+
+    `dois` is plain text: one DOI per line, or comma/space separated.
+    """
     os.makedirs(outdir, exist_ok=True)
     doifile = os.path.join(tempfile.mkdtemp(), "dois.txt")
     with open(doifile, "w") as f:
-        f.write("\n".join(dois) + "\n")
+        f.write("\n".join(_split_dois(dois)) + "\n")
     args = (
         [
             sys.executable,
@@ -91,10 +98,11 @@ def baixar_batch(
 
 
 @mcp.tool()
-def fallback_navegador(dois: list[str], outdir: str, timeout_s: int = 1800) -> str:
+def fallback_navegador(dois: str, outdir: str, timeout_s: int = 1800) -> str:
     """Real-browser fallback (system Chrome, persistent profile) for DOIs the CLI could not find.
 
     Requires the [browser] extra: pip install 'scihub-cli[mcp,browser]'.
+    `dois` is plain text: one DOI per line, or comma/space separated.
     """
     try:
         import playwright.sync_api  # noqa: F401
@@ -109,7 +117,7 @@ def fallback_navegador(dois: list[str], outdir: str, timeout_s: int = 1800) -> s
         )
     doifile = os.path.join(tempfile.mkdtemp(), "dois.txt")
     with open(doifile, "w") as f:
-        f.write("\n".join(dois) + "\n")
+        f.write("\n".join(_split_dois(dois)) + "\n")
     res = _run(
         [sys.executable, "-m", "scihub_cli.fallback_navegador", doifile, "-o", outdir],
         timeout_s,
@@ -119,28 +127,32 @@ def fallback_navegador(dois: list[str], outdir: str, timeout_s: int = 1800) -> s
 
 
 @mcp.tool()
-def verificar(outdir: str, dois: list[str] = None) -> str:
-    """Map PDFs in outdir back to DOIs (DOI printed on the first 2 pages). Returns obtained/invalid/missing."""
+def verificar(outdir: str, dois: str = "") -> str:
+    """Map PDFs in outdir back to DOIs (DOI printed on the first 2 pages). Returns obtained/invalid/missing.
+
+    `dois` is plain text: one DOI per line, or comma/space separated. Empty means
+    derive the list from the filenames in `outdir`.
+    """
     try:
         import pymupdf
     except ImportError:
         return json.dumps(_mcp_extra_missing(), ensure_ascii=False)
-    import re
 
     def norm(s: str) -> str:
         s = re.sub(r"[^a-z0-9 ]", " ", s.lower())
         return re.sub(r"\s+", " ", s).strip()
 
     files = [f for f in os.listdir(outdir) if f.lower().endswith(".pdf")]
-    if not dois:
-        dois = [f.rsplit(".", 1)[0].replace("_", "/", 1) for f in files]
+    dois_list = _split_dois(dois)
+    if not dois_list:
+        dois_list = [f.rsplit(".", 1)[0].replace("_", "/", 1) for f in files]
     mapeados: dict = {}
-    ausentes = list(dois)
+    ausentes = list(dois_list)
     for fn in files:
         stem = fn[:-4]
         esperado = stem.replace("_", "/")  # the CLI's sanitized-DOI filename form
         doi_alvo = next(
-            (d for d in dois if esperado.startswith(d) or d in stem.replace("_", "/")),
+            (d for d in dois_list if esperado.startswith(d) or d in stem.replace("_", "/")),
             None,
         )
         try:
