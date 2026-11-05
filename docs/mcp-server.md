@@ -61,7 +61,12 @@ Fontes sancionadas e gratuitas, configuradas uma única vez em
 `~/.scihub-cli/config.json` (permissões 600, gravadas pelo próprio CLI):
 
 ```bash
-scihub-cli --email seu@email.com        # grava {"email": "..."} no config
+# jeito direto: editar ~/.scihub-cli/config.json mantendo as outras chaves
+{ "email": "seu@email.com" }
+
+# ou o flag --email, que só existe dentro de uma rodada com lote
+# (sozinho ele falha com "the following arguments are required: input_file"):
+scihub-cli lote-de-dois.txt --email seu@email.com
 ```
 
 | Chave do config | Efeito | Custo |
