@@ -30,53 +30,19 @@ from __future__ import annotations
 import argparse
 import json
 import random
-import re
 import sys
 import time
 from pathlib import Path
-from urllib.parse import urlparse
 
 from scihub_cli.config.mirrors import MirrorConfig
 from scihub_cli.core.altcha_solver import is_altcha_challenge_html
 from scihub_cli.core.challenge_detection import is_challenge_html, is_placeholder_pdf
+from scihub_cli.core.content_guard import vincula
 from scihub_cli.core.pdf_link_extractor import extract_pdf_candidates
 
 PERFIL = Path.home() / ".scihub-cli" / "browser-profile"
 MIN_BYTES = 20_000
 MAX_CANDIDATOS = 4
-# Caminho de storage (hash/uuid), típico dos mirrors: o arquivo é chaveado pelo
-# DOI na página, então o caminho em si já é a prova de que veio do registro certo.
-_CAMINHO_OPACO = re.compile(r"^/(?:storage|downloads?)/|/[0-9a-f]{32,}", re.IGNORECASE)
-_HOSTS_CONFIAVEIS = {urlparse(m).netloc for m in MirrorConfig.get_all_mirrors()} | {"sci-net.xyz"}
-
-
-def _texto_do_pdf(caminho: Path, paginas: int = 2) -> str:
-    import pymupdf  # lazy: só custa quando já temos bytes de PDF na mão
-
-    with pymupdf.open(caminho) as doc:
-        return "".join(p.get_text() for p in doc[:paginas])
-
-
-def vincula(doi: str, url: str, pdf: Path | None = None, texto: str | None = None) -> bool:
-    """O arquivo é mesmo o artigo pedido?
-
-    URL com o DOI é uma *alegação*, não evidência: o mirror constrói
-    `https://sci.bban.top/pdf/<doi>.pdf` para registros que não tem e responde
-    com qualquer coisa. Sem este guard um PDF de cardiologia entrou no lugar de
-    um artigo de Learning and Motivation.
-
-    Evidência é (a) o DOI impresso nas duas primeiras páginas, ou (b) caminho de
-    storage opaco num host de mirror/Sci-Net — ali o registro é chaveado pelo
-    DOI, então um acerto não pode ser outro artigo.
-    """
-    if texto is None:
-        if pdf is None:
-            return False
-        texto = _texto_do_pdf(pdf)
-    if doi.lower() in texto.lower():
-        return True
-    partes = urlparse(url)
-    return partes.netloc in _HOSTS_CONFIAVEIS and bool(_CAMINHO_OPACO.search(partes.path))
 
 
 def _autoteste() -> None:

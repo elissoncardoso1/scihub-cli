@@ -12,14 +12,14 @@ class TestFallbackGuard:
     WRONG_TEXT = "FIT Clinical Decision Making A646 JACC March 17, 2015 Volume 65"
 
     def test_url_with_doi_is_not_evidence(self):
-        from scihub_cli.fallback_navegador import vincula
+        from scihub_cli.core.content_guard import vincula
 
         assert not vincula(
             self.DOI, f"https://sci.bban.top/pdf/{self.DOI}.pdf", texto=self.WRONG_TEXT
         )
 
     def test_doi_in_pdf_text_is_evidence(self):
-        from scihub_cli.fallback_navegador import vincula
+        from scihub_cli.core.content_guard import vincula
 
         assert vincula(
             self.DOI,
@@ -28,7 +28,7 @@ class TestFallbackGuard:
         )
 
     def test_opaque_storage_path_on_trusted_host_is_evidence(self):
-        from scihub_cli.fallback_navegador import vincula
+        from scihub_cli.core.content_guard import vincula
 
         assert vincula(
             self.DOI, "https://sci-net.xyz/storage/9744890/" + "a" * 64 + "/Title.pdf", texto=""
@@ -36,7 +36,7 @@ class TestFallbackGuard:
         assert vincula(self.DOI, "https://sci-hub.ru/storage/2024/1/abc/paper.pdf", texto="")
 
     def test_publisher_and_unknown_hosts_rejected(self):
-        from scihub_cli.fallback_navegador import vincula
+        from scihub_cli.core.content_guard import vincula
 
         assert not vincula(
             self.DOI, f"https://onlinelibrary.wiley.com/doi/pdf/{self.DOI}", texto=self.WRONG_TEXT
