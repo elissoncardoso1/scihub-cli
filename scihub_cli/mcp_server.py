@@ -77,7 +77,7 @@ def _classe(erro: str) -> str:
     return "erro"
 
 
-def _baixar_batch_estruturado(res: dict, dois: list[str], outdir: str) -> dict:
+def _baixar_batch_estruturado(res: dict, dois: list[str], outdir: str, only_scihub: bool) -> dict:
     """Turn the CLI run + download-report.json into an actionable JSON result."""
     saida: dict = {"exit_code": res.get("exit_code"), "outdir": outdir}
     if res.get("exit_code") == -1:  # subprocess killed by the tool timeout
@@ -92,11 +92,17 @@ def _baixar_batch_estruturado(res: dict, dois: list[str], outdir: str) -> dict:
         payload = json.load(f)
     resultados = payload.get("results", [])
     saida["obtidos"] = [r.get("identifier") for r in resultados if r.get("success")]
-    saida["falhas"] = {
-        r.get("identifier"): _classe(r.get("error") or "")
-        for r in resultados
-        if not r.get("success")
-    }
+    falhas: dict = {}
+    for r in resultados:
+        if r.get("success"):
+            continue
+        classe = _classe(r.get("error") or "")
+        # A cadeia completa já esgotou as fontes sancionadas: repetir a mesma
+        # chamada não muda nada — o agente precisa saber para não tentar de novo.
+        if classe == "fonte_sem_pdf" and not only_scihub:
+            classe = "indisponivel_oa"
+        falhas[r.get("identifier")] = classe
+    saida["falhas"] = falhas
     saida["report"] = report
     return saida
 
@@ -187,10 +193,11 @@ def baixar_batch(dois: str, outdir: str, only_scihub: bool = False, timeout_s: i
     Limite por chamada: 25-30 DOIs e timeout_s<=240 (hosts MCP cortam em 300s;
     acima disso a chamada é derrubada e o processo continua órfão).
     Retorno JSON: {"exit_code", "obtidos": [...], "falhas": {doi: classe},
-    "report": ..., "outdir"}. Classes: fonte_sem_pdf (nenhuma fonte sancionada
-    tem o artigo — paywall sem cópia OA), gate_403 (publisher
-    bloqueou — use rota de repositório/OA), registro_ausente, timeout,
-    conteudo_divergente, resposta_nao_pdf, erro.
+    "report": ..., "outdir"}. Classes: indisponivel_oa (a cadeia completa já
+    esgotou as fontes sancionadas — NÃO repita a chamada; use repositório ou
+    acesso manual), fonte_sem_pdf (só com only_scihub=true — refaça com a
+    cadeia completa), gate_403 (publisher bloqueou — rota de repositório/OA),
+    registro_ausente, timeout, conteudo_divergente, resposta_nao_pdf, erro.
     Com falhas, rechame com fallback_navegador; confira os arquivos com
     verificar — nunca conte pelo log.
     """
@@ -210,7 +217,10 @@ def baixar_batch(dois: str, outdir: str, only_scihub: bool = False, timeout_s: i
         + [doifile]
     )
     res = _run(args, timeout_s)
-    return json.dumps(_baixar_batch_estruturado(res, _split_dois(dois), outdir), ensure_ascii=False)
+    return json.dumps(
+        _baixar_batch_estruturado(res, _split_dois(dois), outdir, only_scihub),
+        ensure_ascii=False,
+    )
 
 
 @mcp.tool()

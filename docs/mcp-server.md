@@ -123,9 +123,11 @@ Retorno JSON estruturado — nunca o log cru:
   "report": ".../download-report.json", "outdir": "..." }
 ```
 
-Classes de falha e o próximo passo: `fonte_sem_pdf` (nenhuma fonte sancionada
-tem o artigo — paywall sem cópia OA; use rota de repositório ou acesso
-manual), `gate_403` (publisher
+Classes de falha e o próximo passo: `indisponivel_oa` (a cadeia completa já
+esgotou as fontes sancionadas — paywall sem cópia OA; **não repita** a
+chamada, use rota de repositório ou acesso manual), `fonte_sem_pdf` (só
+aparece com `only_scihub=true`: refaça com a cadeia completa), `gate_403`
+(publisher
 bloqueou — use rota de repositório/OA), `registro_ausente` (o espelho serviu o
 folheto placeholder), `conteudo_divergente` (o PDF não confere com o DOI/título
 nas 2 primeiras páginas e foi descartado), `resposta_nao_pdf`, `timeout`,

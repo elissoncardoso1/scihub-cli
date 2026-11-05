@@ -159,11 +159,17 @@ def test_baixar_batch_returns_structured_json(tmp_path, monkeypatch):
 
     assert out["obtidos"] == ["10.1/ok"]
     assert out["falhas"] == {
-        "10.2/no-source": "fonte_sem_pdf",
+        "10.2/no-source": "indisponivel_oa",  # cadeia completa esgotada: não repetir
         "10.3/gate": "gate_403",
         "10.4/wrong": "conteudo_divergente",
     }
     assert out["report"].endswith("download-report.json")
+
+    # Mesma falha vinda do modo só-espelhos fica re-tentável (cadeia completa).
+    out_espelhos = json.loads(
+        mcp_server.baixar_batch(dois="10.2/no-source", outdir=str(outdir), only_scihub=True)
+    )
+    assert out_espelhos["falhas"]["10.2/no-source"] == "fonte_sem_pdf"
 
 
 def test_baixar_batch_timeout_maps_every_doi(tmp_path, monkeypatch):
