@@ -449,7 +449,7 @@ scihub-mcp                             # stdio MCP 服务器
 | 工具 | 用途 |
 | --- | --- |
 | `extrair_dois_csv` | 从 Scopus 风格的 CSV 导出提取 DOI |
-| `baixar_batch` | 运行批量下载（默认 `only_scihub`） |
+| `baixar_batch` | 运行批量下载（默认走完整开放获取链） |
 | `fallback_navegador` | CLI 找不到的 DOI 用真实浏览器重试（需要 `[browser]`） |
 | `verificar` | 把已下载 PDF 映射回 DOI（检查前两页 DOI 字样） |
 

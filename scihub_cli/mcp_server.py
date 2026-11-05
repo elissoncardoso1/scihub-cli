@@ -5,7 +5,7 @@ Exposes the batch-download pipeline as MCP tools so MCP hosts (Claude Desktop,
 Hermes, ...) can call it without wiring shell commands:
 
 - extrair_dois_csv: extract DOIs from a Scopus-style CSV export
-- baixar_batch: run the CLI batch downloader (Sci-Hub only by default)
+- baixar_batch: run the CLI batch downloader (full OA chain by default)
 - fallback_navegador: real-browser fallback for DOIs the CLI cannot find
 - verificar: map downloaded PDFs back to DOIs (PyMuPDF, DOI on first 2 pages)
 
@@ -175,17 +175,20 @@ def extrair_dois_csv(csv_path: str, doi_col: str = "DOI") -> str:
 
 
 @mcp.tool()
-def baixar_batch(dois: str, outdir: str, only_scihub: bool = True, timeout_s: int = 240) -> str:
+def baixar_batch(dois: str, outdir: str, only_scihub: bool = False, timeout_s: int = 240) -> str:
     """Baixa PDFs para uma lista de DOIs. `dois` é texto: um por linha, ou separado por vírgula/espaço.
 
-    only_scihub=true (padrão) usa só os espelhos do Sci-Hub — rápido, cobre
-    artigos até ~2021. only_scihub=false ativa a cadeia completa de
-    acesso aberto (60-90s por DOI): divida o lote quando usá-la.
+    Padrão (only_scihub=false): cadeia completa — acesso aberto primeiro
+    (Unpaywall, OpenAlex, Europe PMC, arXiv) e Sci-Hub no fim; cobre DOI
+    recente e antigo, 60-90s por DOI em DOI sem cópia OA. Divida o lote.
+    only_scihub=true: só os espelhos do Sci-Hub — rápido (~10s), mas cobre
+    só o que os espelhos indexaram (~ate 2021) e devolve fonte_sem_pdf para
+    quase todo DOI >=2022.
     Limite por chamada: 25-30 DOIs e timeout_s<=240 (hosts MCP cortam em 300s;
     acima disso a chamada é derrubada e o processo continua órfão).
     Retorno JSON: {"exit_code", "obtidos": [...], "falhas": {doi: classe},
-    "report": ..., "outdir"}. Classes: fonte_sem_pdf (nenhuma fonte tem o
-    artigo — em DOI >=2022 tente only_scihub=false), gate_403 (publisher
+    "report": ..., "outdir"}. Classes: fonte_sem_pdf (nenhuma fonte sancionada
+    tem o artigo — paywall sem cópia OA), gate_403 (publisher
     bloqueou — use rota de repositório/OA), registro_ausente, timeout,
     conteudo_divergente, resposta_nao_pdf, erro.
     Com falhas, rechame com fallback_navegador; confira os arquivos com

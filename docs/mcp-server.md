@@ -100,17 +100,20 @@ são reportadas, nunca descartadas em silêncio. Coluna errada responde
 `coluna_ausente=true` com `colunas_disponiveis` — nunca uma lista vazia
 silenciosa.
 
-### `baixar_batch(dois, outdir, only_scihub=true, timeout_s=240)`
+### `baixar_batch(dois, outdir, only_scihub=false, timeout_s=240)`
 
 `dois` é texto simples: um DOI por linha, ou separados por vírgula/espaço.
 É texto (e não lista) porque hosts MCP que repassam a chamada como JSON livre
 embrulham o array em `{"item": [...]}` e o rejeitam antes da execução.
 
-Executa o downloader. Por padrão `only_scihub=true` restringe a cadeia de
-fontes ao Sci-Hub (rápido). `only_scihub=false` ativa a cadeia completa de
-acesso aberto (OpenAlex, Europe PMC, Unpaywall, arXiv…), que custa 60–90s por
-DOI. Limite por chamada: 25–30 DOIs e `timeout_s<=240` (hosts MCP cortam em
-300s; acima disso a chamada é derrubada e o processo continua órfão).
+Executa o downloader. Por padrão `only_scihub=false` roda a cadeia completa de
+acesso aberto (Unpaywall, OpenAlex, Europe PMC, arXiv…, com Sci-Hub no fim),
+que custa 60–90s por DOI sem cópia OA. `only_scihub=true` restringe aos
+espelhos do Sci-Hub — ~10s por lote, mas cobre só o que os espelhos indexaram
+(~até 2021): em medição de 2026-11-05, 5 DOIs ≥2022 de 5 editoras deram 0/5
+nesse modo e 1/5 (OA) no modo completo. Limite por chamada: 25–30 DOIs e
+`timeout_s<=240` (hosts MCP cortam em 300s; acima disso a chamada é derrubada
+e o processo continua órfão).
 
 Retorno JSON estruturado — nunca o log cru:
 
@@ -120,8 +123,9 @@ Retorno JSON estruturado — nunca o log cru:
   "report": ".../download-report.json", "outdir": "..." }
 ```
 
-Classes de falha e o próximo passo: `fonte_sem_pdf` (nenhuma fonte tem o
-artigo; em DOI ≥2022 tente `only_scihub=false`), `gate_403` (publisher
+Classes de falha e o próximo passo: `fonte_sem_pdf` (nenhuma fonte sancionada
+tem o artigo — paywall sem cópia OA; use rota de repositório ou acesso
+manual), `gate_403` (publisher
 bloqueou — use rota de repositório/OA), `registro_ausente` (o espelho serviu o
 folheto placeholder), `conteudo_divergente` (o PDF não confere com o DOI/título
 nas 2 primeiras páginas e foi descartado), `resposta_nao_pdf`, `timeout`,

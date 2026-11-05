@@ -205,3 +205,8 @@ def test_timeout_s_default_fits_the_mcp_host_cap():
     """Hosts cut MCP calls at 300s: the tool default must sit below that."""
     assert _schemas()["baixar_batch"]["properties"]["timeout_s"]["default"] == 240
     assert _schemas()["fallback_navegador"]["properties"]["timeout_s"]["default"] == 240
+
+
+def test_baixar_batch_defaults_to_the_full_chain():
+    """Mirror-only mode returned 0/5 for 2022+ DOIs; the OA chain is the default."""
+    assert _schemas()["baixar_batch"]["properties"]["only_scihub"]["default"] is False

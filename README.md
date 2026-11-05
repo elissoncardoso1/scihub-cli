@@ -226,7 +226,7 @@ Point an MCP host at it, e.g. Claude Desktop `claude_desktop_config.json` or any
 | Tool | Purpose |
 | --- | --- |
 | `extrair_dois_csv` | Extract DOIs from a Scopus-style CSV export |
-| `baixar_batch` | Run the batch downloader (`only_scihub` by default) |
+| `baixar_batch` | Run the batch downloader (full OA chain by default) |
 | `fallback_navegador` | Real-browser retry for DOIs the CLI could not find (needs `[browser]`) |
 | `verificar` | Map downloaded PDFs back to DOIs (DOI check on the first 2 pages) |
 
