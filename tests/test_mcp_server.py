@@ -121,3 +121,87 @@ class TestMcpServer:
 
         with open(written["doifile"]) as f:
             assert f.read().split() == ["10.1002/da.22788", "10.1007/s00737-015-0512-5"]
+
+
+def test_baixar_batch_returns_structured_json(tmp_path, monkeypatch):
+    """The tool must hand the agent classes, not a raw log tail."""
+    import json
+
+    from scihub_cli import mcp_server
+
+    outdir = tmp_path / "out"
+    outdir.mkdir()
+    (outdir / "download-report.json").write_text(
+        json.dumps(
+            {
+                "results": [
+                    {"identifier": "10.1/ok", "success": True},
+                    {
+                        "identifier": "10.2/no-source",
+                        "success": False,
+                        "error": "Could not find PDF URL for 10.2/no-source from any source",
+                    },
+                    {"identifier": "10.3/gate", "success": False, "error": "Access denied (403)"},
+                    {
+                        "identifier": "10.4/wrong",
+                        "success": False,
+                        "error": "conteudo_divergente: o PDF nao confere",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        mcp_server, "_run", lambda args, timeout: {"exit_code": 1, "output": "", "stderr_tail": ""}
+    )
+    out = json.loads(mcp_server.baixar_batch(dois="10.1/ok\n10.2/no-source", outdir=str(outdir)))
+
+    assert out["obtidos"] == ["10.1/ok"]
+    assert out["falhas"] == {
+        "10.2/no-source": "fonte_sem_pdf",
+        "10.3/gate": "gate_403",
+        "10.4/wrong": "conteudo_divergente",
+    }
+    assert out["report"].endswith("download-report.json")
+
+
+def test_baixar_batch_timeout_maps_every_doi(tmp_path, monkeypatch):
+    import json
+
+    from scihub_cli import mcp_server
+
+    monkeypatch.setattr(
+        mcp_server,
+        "_run",
+        lambda args, timeout: {
+            "exit_code": -1,
+            "output": f"TIMEOUT after {timeout}s",
+            "stderr_tail": "",
+        },
+    )
+    out = json.loads(mcp_server.baixar_batch(dois="10.1/a\n10.2/b", outdir=str(tmp_path)))
+
+    assert out["falhas"] == {"10.1/a": "timeout", "10.2/b": "timeout"}
+    assert "240" in out["erro"]
+
+
+def test_extrair_csv_coluna_ausente(tmp_path):
+    import json
+
+    from scihub_cli import mcp_server
+
+    csv_path = tmp_path / "export.csv"
+    csv_path.write_text("EID,Title\n2-s2.0-1,Sem DOI aqui\n", encoding="utf-8")
+
+    out = json.loads(mcp_server.extrair_dois_csv(str(csv_path), doi_col="DOI"))
+
+    assert out["coluna_ausente"] is True
+    assert out["colunas_disponiveis"] == ["EID", "Title"]
+    assert out["dois"] == []
+
+
+def test_timeout_s_default_fits_the_mcp_host_cap():
+    """Hosts cut MCP calls at 300s: the tool default must sit below that."""
+    assert _schemas()["baixar_batch"]["properties"]["timeout_s"]["default"] == 240
+    assert _schemas()["fallback_navegador"]["properties"]["timeout_s"]["default"] == 240

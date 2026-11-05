@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 
 from scihub_cli.models import DownloadResult
-from scihub_cli.scihub_dl_refactored import _write_failure_report
+from scihub_cli.scihub_dl_refactored import _write_report
 
 
 def _build_result(identifier: str, success: bool, **kwargs) -> DownloadResult:
@@ -14,7 +14,8 @@ def _build_result(identifier: str, success: bool, **kwargs) -> DownloadResult:
     )
 
 
-def test_write_failure_report_skips_when_all_success(tmp_path: Path):
+def test_write_report_is_written_even_when_all_success(tmp_path: Path):
+    """MCP tools read the report to build a structured result: always written."""
     results = [
         _build_result(
             "10.1/ok",
@@ -25,10 +26,14 @@ def test_write_failure_report_skips_when_all_success(tmp_path: Path):
         )
     ]
 
-    report_path = _write_failure_report(results, str(tmp_path))
+    report_path = _write_report(results, str(tmp_path))
 
-    assert report_path is None
-    assert not (tmp_path / "download-report.json").exists()
+    assert report_path is not None
+    payload = json.loads(Path(report_path).read_text(encoding="utf-8"))
+    assert payload["summary"]["total"] == 1
+    assert payload["summary"]["download_failures"] == 0
+    assert payload["download_failures"] == []
+    assert payload["results"][0]["identifier"] == "10.1/ok"
 
 
 def test_write_failure_report_contains_failures(tmp_path: Path):
@@ -67,7 +72,7 @@ def test_write_failure_report_contains_failures(tmp_path: Path):
         ),
     ]
 
-    report_path = _write_failure_report(results, str(tmp_path))
+    report_path = _write_report(results, str(tmp_path))
 
     assert report_path is not None
     payload = json.loads(Path(report_path).read_text(encoding="utf-8"))

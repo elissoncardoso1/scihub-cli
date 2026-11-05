@@ -91,13 +91,16 @@ Lê um CSV (células com citação longa e abstracts multi-parágrafo são trata
 corretamente via `DictReader`) e devolve:
 
 ```json
-{ "total_rows": 10, "dois": ["10.1002/jaba.908", "..."], "sem_doi": ["linha 3: EID=..."] }
+{ "total_rows": 10, "dois": ["10.1002/jaba.908", "..."], "sem_doi": ["linha 3: EID=..."],
+  "coluna_ausente": false, "colunas_disponiveis": ["DOI", "EID", "Title"] }
 ```
 
 DOIs duplicados são removidos preservando a ordem; linhas sem DOI mas com EID
-são reportadas, nunca descartadas em silêncio.
+são reportadas, nunca descartadas em silêncio. Coluna errada responde
+`coluna_ausente=true` com `colunas_disponiveis` — nunca uma lista vazia
+silenciosa.
 
-### `baixar_batch(dois, outdir, only_scihub=true, timeout_s=1200)`
+### `baixar_batch(dois, outdir, only_scihub=true, timeout_s=240)`
 
 `dois` é texto simples: um DOI por linha, ou separados por vírgula/espaço.
 É texto (e não lista) porque hosts MCP que repassam a chamada como JSON livre
@@ -106,9 +109,25 @@ embrulham o array em `{"item": [...]}` e o rejeitam antes da execução.
 Executa o downloader. Por padrão `only_scihub=true` restringe a cadeia de
 fontes ao Sci-Hub (rápido). `only_scihub=false` ativa a cadeia completa de
 acesso aberto (OpenAlex, Europe PMC, Unpaywall, arXiv…), que custa 60–90s por
-DOI. Retorna o final do log e o caminho de `download-report.json`.
+DOI. Limite por chamada: 25–30 DOIs e `timeout_s<=240` (hosts MCP cortam em
+300s; acima disso a chamada é derrubada e o processo continua órfão).
 
-### `fallback_navegador(dois, outdir, timeout_s=1800)`
+Retorno JSON estruturado — nunca o log cru:
+
+```json
+{ "exit_code": 1, "obtidos": ["10.1901/jaba.2012.45-721"],
+  "falhas": { "10.1002/wps.20267": "fonte_sem_pdf" },
+  "report": ".../download-report.json", "outdir": "..." }
+```
+
+Classes de falha e o próximo passo: `fonte_sem_pdf` (nenhuma fonte tem o
+artigo; em DOI ≥2022 tente `only_scihub=false`), `gate_403` (publisher
+bloqueou — use rota de repositório/OA), `registro_ausente` (o espelho serviu o
+folheto placeholder), `conteudo_divergente` (o PDF não confere com o DOI/título
+nas 2 primeiras páginas e foi descartado), `resposta_nao_pdf`, `timeout`,
+`erro`. Detalhes de cada falha ficam em `download-report.json`.
+
+### `fallback_navegador(dois, outdir, timeout_s=240)`
 
 `dois` é texto simples: um DOI por linha, ou separados por vírgula/espaço.
 
@@ -117,6 +136,11 @@ Para o que o CLI não obtém, abre mirror/Sci-Net/publisher no Chrome do sistema
 protegidas por desafio (ALTCHA/Cloudflare) e — antes de gravar qualquer arquivo
 — **vincula o PDF ao DOI pedido** (guarda contra o mirror devolver outro
 artigo). Requer `[browser]`.
+
+Limite: 4–5 DOIs por chamada (a chamada é bloqueante e o host corta em 300s) —
+acima disso, um DOI por vez. Retorno JSON:
+`{"exit_code", "obtidos": N, "falhas": {doi: status}, "relatorio": ...}`,
+com o detalhe por item em `relatorio_fallback.json`.
 
 ### `verificar(outdir, dois="")`
 

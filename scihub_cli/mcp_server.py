@@ -52,6 +52,55 @@ def _split_dois(dois: str) -> list[str]:
     return [d for d in re.split(r"[\s,]+", dois.strip()) if d]
 
 
+# Falha -> classe que o agente usa para decidir o próximo passo.
+# Ordem importa: a classe mais específica vem primeiro.
+_CLASSES = (
+    ("conteudo_divergente", "conteudo_divergente"),
+    ("placeholder brochure", "registro_ausente"),
+    ("all sources failed", "fonte_sem_pdf"),
+    ("could not find pdf url", "fonte_sem_pdf"),
+    ("no untried download url", "fonte_sem_pdf"),
+    ("access denied (403)", "gate_403"),
+    ("http 403", "gate_403"),
+    ("not a valid pdf", "resposta_nao_pdf"),
+    ("html instead of pdf", "resposta_nao_pdf"),
+    ("timeout", "timeout"),
+    ("deadline", "timeout"),
+)
+
+
+def _classe(erro: str) -> str:
+    lowered = (erro or "").lower()
+    for token, classe in _CLASSES:
+        if token in lowered:
+            return classe
+    return "erro"
+
+
+def _baixar_batch_estruturado(res: dict, dois: list[str], outdir: str) -> dict:
+    """Turn the CLI run + download-report.json into an actionable JSON result."""
+    saida: dict = {"exit_code": res.get("exit_code"), "outdir": outdir}
+    if res.get("exit_code") == -1:  # subprocess killed by the tool timeout
+        saida["falhas"] = dict.fromkeys(dois, "timeout")
+        saida["erro"] = res.get("output") or "timeout"
+        return saida
+    report = os.path.join(outdir, "download-report.json")
+    if not os.path.exists(report):
+        saida["erro"] = ("sem_relatorio: " + (res.get("output") or ""))[-400:]
+        return saida
+    with open(report, encoding="utf-8") as f:
+        payload = json.load(f)
+    resultados = payload.get("results", [])
+    saida["obtidos"] = [r.get("identifier") for r in resultados if r.get("success")]
+    saida["falhas"] = {
+        r.get("identifier"): _classe(r.get("error") or "")
+        for r in resultados
+        if not r.get("success")
+    }
+    saida["report"] = report
+    return saida
+
+
 def vibe_mcp_add_command(remote_url: str = "") -> list[str]:
     """The `vibe mcp add` command that registers this server in Mistral Vibe.
 
@@ -86,25 +135,61 @@ def vibe_mcp_add_command(remote_url: str = "") -> list[str]:
 
 @mcp.tool()
 def extrair_dois_csv(csv_path: str, doi_col: str = "DOI") -> str:
-    """Extract DOIs from a Scopus-style CSV export (handles quoted cells with long abstracts)."""
+    """Extrai DOIs de um CSV estilo export do Scopus (células com abstract longo OK).
+
+    Retorno JSON: {"total_rows", "dois", "sem_doi", "coluna_ausente",
+    "colunas_disponiveis"}. Se `doi_col` não existir no CSV, responde
+    coluna_ausente=true com as colunas disponíveis — nunca uma lista vazia
+    silenciosa.
+    """
     with open(csv_path, newline="", encoding="utf-8-sig") as f:
-        rows = list(csv.DictReader(f))
+        reader = csv.DictReader(f)
+        rows = list(reader)
+        colunas = list(reader.fieldnames or [])
+    if doi_col not in colunas:
+        return json.dumps(
+            {
+                "total_rows": len(rows),
+                "dois": [],
+                "sem_doi": [],
+                "coluna_ausente": True,
+                "colunas_disponiveis": colunas,
+            },
+            ensure_ascii=False,
+        )
     dois, sem_doi = [], []
     for n, r in enumerate(rows, 1):
         d = (r.get(doi_col) or "").replace("https://doi.org/", "").strip()
         (dois if d else sem_doi).append(d if d else f"line {n}: EID={r.get('EID', '?')}")
     uniq = list(dict.fromkeys(dois))
     return json.dumps(
-        {"total_rows": len(rows), "dois": uniq, "sem_doi": sem_doi},
+        {
+            "total_rows": len(rows),
+            "dois": uniq,
+            "sem_doi": sem_doi,
+            "coluna_ausente": False,
+            "colunas_disponiveis": colunas,
+        },
         ensure_ascii=False,
     )
 
 
 @mcp.tool()
-def baixar_batch(dois: str, outdir: str, only_scihub: bool = True, timeout_s: int = 1200) -> str:
-    """Run the scihub-cli batch downloader. only_scihub=False enables the full OA chain (slow, 60-90s per DOI).
+def baixar_batch(dois: str, outdir: str, only_scihub: bool = True, timeout_s: int = 240) -> str:
+    """Baixa PDFs para uma lista de DOIs. `dois` é texto: um por linha, ou separado por vírgula/espaço.
 
-    `dois` is plain text: one DOI per line, or comma/space separated.
+    only_scihub=true (padrão) usa só os espelhos do Sci-Hub — rápido, cobre
+    artigos até ~2021. only_scihub=false ativa a cadeia completa de
+    acesso aberto (60-90s por DOI): divida o lote quando usá-la.
+    Limite por chamada: 25-30 DOIs e timeout_s<=240 (hosts MCP cortam em 300s;
+    acima disso a chamada é derrubada e o processo continua órfão).
+    Retorno JSON: {"exit_code", "obtidos": [...], "falhas": {doi: classe},
+    "report": ..., "outdir"}. Classes: fonte_sem_pdf (nenhuma fonte tem o
+    artigo — em DOI >=2022 tente only_scihub=false), gate_403 (publisher
+    bloqueou — use rota de repositório/OA), registro_ausente, timeout,
+    conteudo_divergente, resposta_nao_pdf, erro.
+    Com falhas, rechame com fallback_navegador; confira os arquivos com
+    verificar — nunca conte pelo log.
     """
     os.makedirs(outdir, exist_ok=True)
     doifile = os.path.join(tempfile.mkdtemp(), "dois.txt")
@@ -122,19 +207,19 @@ def baixar_batch(dois: str, outdir: str, only_scihub: bool = True, timeout_s: in
         + [doifile]
     )
     res = _run(args, timeout_s)
-    res["outdir"] = outdir
-    report = os.path.join(outdir, "download-report.json")
-    if os.path.exists(report):
-        res["report"] = report
-    return json.dumps(res, ensure_ascii=False)
+    return json.dumps(_baixar_batch_estruturado(res, _split_dois(dois), outdir), ensure_ascii=False)
 
 
 @mcp.tool()
-def fallback_navegador(dois: str, outdir: str, timeout_s: int = 1800) -> str:
-    """Real-browser fallback (system Chrome, persistent profile) for DOIs the CLI could not find.
+def fallback_navegador(dois: str, outdir: str, timeout_s: int = 240) -> str:
+    """Re-tentativa com navegador real (Chrome do sistema, perfil persistente) para DOIs que o baixar_batch não obteve.
 
-    Requires the [browser] extra: pip install 'scihub-cli[mcp,browser]'.
-    `dois` is plain text: one DOI per line, or comma/space separated.
+    `dois` é texto: um por linha, ou separado por vírgula/espaço.
+    Limite: 4-5 DOIs por chamada (a chamada é bloqueante e o host MCP corta em
+    300s) — passe um DOI por vez acima disso.
+    Requer o extra [browser]: pip install 'scihub-cli[mcp,browser]'.
+    Retorno JSON: {"exit_code", "obtidos": N, "falhas": {doi: status},
+    "relatorio": ...}. status: falhou | erro | timeout.
     """
     try:
         import playwright.sync_api  # noqa: F401
@@ -142,8 +227,8 @@ def fallback_navegador(dois: str, outdir: str, timeout_s: int = 1800) -> str:
         return json.dumps(
             {
                 "exit_code": -1,
-                "output": "playwright not installed. Install with: "
-                "pip install 'scihub-cli[mcp,browser]' (uses the system Chrome).",
+                "erro": "playwright não instalado. Instale com: "
+                "pip install 'scihub-cli[mcp,browser]' (usa o Chrome do sistema).",
             },
             ensure_ascii=False,
         )
@@ -154,16 +239,33 @@ def fallback_navegador(dois: str, outdir: str, timeout_s: int = 1800) -> str:
         [sys.executable, "-m", "scihub_cli.fallback_navegador", doifile, "-o", outdir],
         timeout_s,
     )
-    res["relatorio"] = os.path.join(outdir, "relatorio_fallback.json")
-    return json.dumps(res, ensure_ascii=False)
+    relatorio = os.path.join(outdir, "relatorio_fallback.json")
+    saida: dict = {"exit_code": res.get("exit_code"), "relatorio": relatorio}
+    if res.get("exit_code") == -1:
+        saida["falhas"] = dict.fromkeys(_split_dois(dois), "timeout")
+        saida["erro"] = res.get("output") or "timeout"
+        return json.dumps(saida, ensure_ascii=False)
+    if os.path.exists(relatorio):
+        with open(relatorio, encoding="utf-8") as f:
+            itens = json.load(f)
+        ok = {"baixado", "ja_tinha"}
+        saida["obtidos"] = sum(1 for i in itens if i.get("status") in ok)
+        saida["falhas"] = {
+            i.get("doi"): i.get("status") or "erro" for i in itens if i.get("status") not in ok
+        }
+    else:
+        saida["erro"] = (res.get("output") or "sem_relatorio")[-400:]
+    return json.dumps(saida, ensure_ascii=False)
 
 
 @mcp.tool()
 def verificar(outdir: str, dois: str = "") -> str:
-    """Map PDFs in outdir back to DOIs (DOI printed on the first 2 pages). Returns obtained/invalid/missing.
+    """Confere os PDFs de `outdir` contra os DOIs (DOI nas 2 primeiras páginas).
 
-    `dois` is plain text: one DOI per line, or comma/space separated. Empty means
-    derive the list from the filenames in `outdir`.
+    `dois` é texto: um por linha, ou separado por vírgula/espaço. Vazio deriva
+    a lista dos nomes de arquivo em `outdir`.
+    Retorno JSON: {"obtidos": {doi: arquivo}, "invalidos": {doi: {...}},
+    "erros": {...}, "ausentes": [...]}. Conte por aqui, nunca pelo log.
     """
     try:
         import pymupdf

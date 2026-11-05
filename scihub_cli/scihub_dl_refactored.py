@@ -41,12 +41,14 @@ def _result_to_dict(result: DownloadResult) -> dict:
     }
 
 
-def _write_failure_report(results: list[DownloadResult], output_dir: str) -> str | None:
+def _write_report(results: list[DownloadResult], output_dir: str) -> str:
+    """Persist the per-DOI outcome of a run.
+
+    Always written (also on full success): MCP tools and agents read this file
+    to build a structured result instead of parsing the human log.
+    """
     failures = [result for result in results if not result.success]
     md_failures = [result for result in results if result.success and result.md_success is False]
-    if not failures and not md_failures:
-        return None
-
     successful_downloads = [result for result in results if result.success]
     md_attempted = [result for result in successful_downloads if result.md_success is not None]
     md_successes = [result for result in successful_downloads if result.md_success is True]
@@ -279,9 +281,11 @@ def main():
                 error = result.md_error or "Unknown error"
                 logger.warning(f"  - {result.identifier}: {error}")
 
-        report_path = _write_failure_report(results, args.output)
-        if report_path:
+        report_path = _write_report(results, args.output)
+        if failures:
             logger.warning(f"Failure report saved to: {report_path}")
+        else:
+            logger.info(f"Download report saved to: {report_path}")
 
         exit_code = 0 if len(failures) == 0 else 1
         if strict_md and md_failures:
