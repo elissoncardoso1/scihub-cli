@@ -36,7 +36,10 @@ class YearDetector:
 
         try:
             url = f"{self.base_url}/{doi}"
-            response = self.session.get(url, timeout=10)
+            # Crossref polite pool: explicit mailto param alongside the
+            # User-Agent one (documented entry point, no key required).
+            params = {"mailto": settings.email} if settings.email else {}
+            response = self.session.get(url, params=params, timeout=10)
 
             if response.status_code == 200:
                 data = response.json()

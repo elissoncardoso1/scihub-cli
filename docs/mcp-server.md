@@ -55,6 +55,27 @@ sozinho com a instrução de instalação, em vez de falhar silenciosamente.
 
 ---
 
+## Configuração das APIs de acesso aberto
+
+Fontes sancionadas e gratuitas, configuradas uma única vez em
+`~/.scihub-cli/config.json` (permissões 600, gravadas pelo próprio CLI):
+
+```bash
+scihub-cli --email seu@email.com        # grava {"email": "..."} no config
+```
+
+| Chave do config | Efeito | Custo |
+| --- | --- | --- |
+| `email` | habilita o **Unpaywall** (a API exige `?email=`, sem ela responde 422 e a fonte fica de fora da cadeia) e entra como `mailto=` nas chamadas de **Crossref** e **OpenAlex** (polite pool) | grátis |
+| `core_api_key` | habilita o **CORE** quando a rodada usa `--enable-core`; sem chave a API funciona com cota menor (5 req/10 s) | grátis |
+| `openalex_api_key` | chave do OpenAlex (opcional; sem ela também funciona) | grátis |
+
+Sem `email` configurado o log avisa `No email configured; Unpaywall will be
+disabled for this run` e a cadeia perde uma fonte importante — principalmente
+para DOIs ≥2022, que os espelhos do Sci-Hub não indexam.
+
+---
+
 ## As 4 ferramentas
 
 | Ferramenta | Propósito |
