@@ -20,7 +20,7 @@ from .config.domains import (
 )
 from .config.settings import settings
 from .converters.pdf_to_md import PdfToMarkdownConverter
-from .core.content_guard import vincula
+from .core.content_guard import titulo_crossref, vincula
 from .core.doi_processor import DOIProcessor
 from .core.downloader import FileDownloader
 from .core.file_manager import FileManager
@@ -490,30 +490,45 @@ class SciHubClient:
                             clear_trace()
                     if success:
                         titulo = metadata.get("title") if isinstance(metadata, dict) else None
-                        if not self.file_manager.validate_file(output_path):
-                            error_msg = "Downloaded file validation failed"
-                            logger.error(error_msg)
-                            if os.path.exists(output_path):
-                                os.unlink(output_path)
-                            success = False
-                        elif normalized_identifier.startswith("10.") and not vincula(
-                            normalized_identifier, candidate_url, pdf=output_path, titulo=titulo
-                        ):
+                        ok = self.file_manager.validate_file(output_path)
+                        divergente = False
+                        if ok and normalized_identifier.startswith("10."):
+                            ok = vincula(
+                                normalized_identifier,
+                                candidate_url,
+                                pdf=output_path,
+                                titulo=titulo,
+                            )
+                            if not ok and titulo is None:
+                                # Espelho não traz metadado: busca o título de
+                                # referência (Crossref) antes de descartar.
+                                referencia = titulo_crossref(normalized_identifier)
+                                ok = bool(referencia) and vincula(
+                                    normalized_identifier,
+                                    candidate_url,
+                                    pdf=output_path,
+                                    titulo=referencia,
+                                )
+                            divergente = not ok
+                        if ok:
+                            download_url = candidate_url
+                            source = candidate_source or source
+                            _release_reserved_output(remove_file=False)
+                            break
+
+                        if divergente:
                             # URL com o DOI é alegação, não evidência: o arquivo
                             # tem que conferir nas 2 primeiras páginas.
                             error_msg = (
                                 "conteudo_divergente: o PDF nao confere com o "
                                 "DOI/titulo nas 2 primeiras paginas"
                             )
-                            logger.error(error_msg)
-                            if os.path.exists(output_path):
-                                os.unlink(output_path)
-                            success = False
                         else:
-                            download_url = candidate_url
-                            source = candidate_source or source
-                            _release_reserved_output(remove_file=False)
-                            break
+                            error_msg = "Downloaded file validation failed"
+                        logger.error(error_msg)
+                        if os.path.exists(output_path):
+                            os.unlink(output_path)
+                        success = False
 
                     if "sci-hub" in candidate_url.lower():
                         logger.warning("Sci-Hub download failed, invalidating mirror cache")
