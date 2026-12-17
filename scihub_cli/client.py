@@ -5,11 +5,14 @@ Main Sci-Hub client providing high-level interface with multi-source support.
 import os
 import re
 import time
+from collections import deque
 from collections.abc import Callable
-from dataclasses import replace
+from copy import copy
+from dataclasses import dataclass
+from functools import lru_cache
 from html import unescape
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlparse
 
 from .config.domains import (
@@ -20,6 +23,7 @@ from .config.domains import (
 )
 from .config.settings import settings
 from .converters.pdf_to_md import PdfToMarkdownConverter
+from .core.challenge_detection import is_scihub_host
 from .core.content_guard import titulo_crossref, vincula
 from .core.doi_processor import DOIProcessor
 from .core.downloader import FileDownloader
@@ -35,6 +39,7 @@ from .core.identifier_classifier import (
 )
 from .core.mirror_manager import MirrorManager
 from .core.parser import ContentParser
+from .core.resume import ResumeCache
 from .core.source_manager import SourceManager
 from .models import DownloadProgress, DownloadResult, ProgressCallback
 from .network.session import BasicSession
@@ -47,6 +52,7 @@ from .sources.html_landing_source import HTMLLandingSource
 from .sources.openaire_source import OpenAireSource
 from .sources.openalex_source import OpenAlexSource
 from .sources.osti_source import OSTISource
+from .sources.pmc_open_data_source import PMCOpenDataSource
 from .sources.pmc_source import PMCSource
 from .sources.scihub_source import SciHubSource
 from .sources.unpaywall_source import UnpaywallSource
@@ -59,6 +65,13 @@ logger = get_logger(__name__)
 # small, explicit cap lets us move through a couple of alternate providers
 # without turning a single paper into an unbounded retry loop.
 MAX_SOURCE_FALLBACK_ROUNDS = 2
+_DOWNLOAD_RESULT_FIELDS = frozenset(DownloadResult.__dataclass_fields__)
+
+
+@dataclass(slots=True)
+class _BatchGroup:
+    representative: str
+    entries: list[tuple[int, str, str]]
 
 
 class SciHubClient:
@@ -95,6 +108,7 @@ class SciHubClient:
         only_scihub: bool = False,
         download_deadline_seconds: float | None = None,
         academic_only: bool = False,
+        resume: bool = False,
     ):
         """Initialize client with optional dependency injection."""
 
@@ -117,6 +131,7 @@ class SciHubClient:
         self.fast_fail = fast_fail
         self.download_deadline_seconds = download_deadline_seconds
         self.academic_only = academic_only
+        self.resume_cache = ResumeCache(self.output_dir) if resume else None
         self._pii_doi_cache: dict[str, str | None] = {}
 
         # Dependency injection with defaults
@@ -136,68 +151,50 @@ class SciHubClient:
 
         # Multi-source support
         if source_manager is None:
-            sources = [
-                SciHubSource(
-                    mirror_manager=self.mirror_manager,
-                    parser=self.parser,
-                    doi_processor=self.doi_processor,
-                    downloader=self.downloader,
-                )
-            ]
+            # Keep the construction order aligned with the source priorities.
+            oa_options = {"timeout": self.timeout, "fast_fail": self.fast_fail}
 
             # Only the Sci-Hub source is kept when the caller restricts routing.
             if only_scihub:
                 logger.info("only_scihub: skipping every open-access source")
-            else:
-                # Direct URL sources: enable direct PDF and PMC handling for URL inputs
-                sources.insert(0, HTMLLandingSource(downloader=self.downloader))
-                sources.insert(0, PMCSource(downloader=self.downloader))
-                sources.insert(0, DirectPDFSource())
-
-                # arXiv: Free and open, always enabled (high priority for preprints)
-                sources.insert(0, ArxivSource(timeout=self.timeout))
-
-                # OSTI: DOE technical report DOIs (10.2172)
-                sources.insert(0, OSTISource())
-
-                # OpenAlex: OA metadata + PDF links, no email required
-                sources.insert(
-                    0,
-                    OpenAlexSource(
-                        timeout=self.timeout,
-                        email=self.email,
-                        api_key=settings.openalex_api_key,
-                        fast_fail=self.fast_fail,
-                    ),
-                )
-
-                # Europe PMC: OA discovery for biomedical literature (no email required)
-                sources.insert(
-                    0,
-                    EuropePMCSource(timeout=self.timeout, fast_fail=self.fast_fail),
-                )
-                sources.insert(
-                    0,
-                    EuropePMCOASource(timeout=self.timeout, fast_fail=self.fast_fail),
-                )
-
-                # Only enable Unpaywall when email is provided
-                if self.email:
-                    sources.insert(
-                        0,
-                        UnpaywallSource(
-                            email=self.email, timeout=self.timeout, fast_fail=self.fast_fail
-                        ),
+                sources = [
+                    SciHubSource(
+                        mirror_manager=self.mirror_manager,
+                        parser=self.parser,
+                        doi_processor=self.doi_processor,
+                        downloader=self.downloader,
                     )
-
-                # CORE does not require email, keep as OA fallback (unless explicitly disabled)
+                ]
+            else:
+                sources = [
+                    EuropePMCOASource(**oa_options),
+                    EuropePMCSource(**oa_options),
+                    OpenAlexSource(
+                        email=self.email, api_key=settings.openalex_api_key, **oa_options
+                    ),
+                    OSTISource(),
+                    ArxivSource(timeout=self.timeout),
+                    DirectPDFSource(),
+                    PMCSource(downloader=self.downloader),
+                    HTMLLandingSource(downloader=self.downloader),
+                ]
+                if self.email:
+                    sources.insert(0, UnpaywallSource(email=self.email, **oa_options))
+                if self.mirror_manager.mirrors:
+                    sources.append(
+                        SciHubSource(
+                            mirror_manager=self.mirror_manager,
+                            parser=self.parser,
+                            doi_processor=self.doi_processor,
+                            downloader=self.downloader,
+                        )
+                    )
                 if self.enable_core:
                     sources.append(CORESource(api_key=settings.core_api_key, timeout=self.timeout))
                 else:
                     logger.info("CORE source disabled by configuration")
-
-                # OpenAIRE is a sequential fallback after faster OA sources.
-                sources.append(OpenAireSource(timeout=self.timeout, fast_fail=self.fast_fail))
+                sources.append(PMCOpenDataSource(timeout=min(5, self.timeout)))
+                sources.append(OpenAireSource(**oa_options))
 
             self.source_manager = SourceManager(
                 sources=sources,
@@ -234,6 +231,35 @@ class SciHubClient:
                     success=False,
                     error=error,
                 )
+
+            if self.resume_cache is not None:
+                started = time.time()
+                cached = self.resume_cache.lookup(identifier)
+                if cached is not None:
+                    md_path, md_success, md_error = self._maybe_convert_pdf(cached.path)
+                    if progress_callback:
+                        progress_callback(
+                            DownloadProgress(
+                                identifier=identifier,
+                                url=Path(cached.path).as_uri(),
+                                bytes_downloaded=cached.size,
+                                total_bytes=cached.size,
+                                done=True,
+                            )
+                        )
+                    logger.info("Reusing verified local PDF for %s", doi)
+                    return DownloadResult(
+                        identifier=identifier,
+                        normalized_identifier=doi,
+                        success=True,
+                        file_path=cached.path,
+                        file_size=cached.size,
+                        source="local-resume",
+                        download_time=time.time() - started,
+                        md_path=md_path,
+                        md_success=md_success,
+                        md_error=md_error,
+                    )
 
             return self._download_single_paper(
                 identifier=identifier,
@@ -275,41 +301,27 @@ class SciHubClient:
                 logger.info(f"Resolved ScienceDirect PII to DOI: {resolved}")
                 normalized_identifier = resolved
 
-        def _build_result(
-            *,
-            success: bool,
-            file_path: str | None = None,
-            file_size: int | None = None,
-            metadata: dict | None = None,
-            source: str | None = None,
-            download_url: str | None = None,
-            error: str | None = None,
-            md_path: str | None = None,
-            md_success: bool | None = None,
-            md_error: str | None = None,
-            source_attempts: list[dict[str, Any]] | None = None,
-            html_snapshots: list[dict[str, Any]] | None = None,
-        ) -> DownloadResult:
-            title = metadata.get("title") if isinstance(metadata, dict) else None
-            year = metadata.get("year") if isinstance(metadata, dict) else None
+        def _build_result(*, success: bool, **details: Any) -> DownloadResult:
+            fields = metadata if isinstance(metadata, dict) else {}
             return DownloadResult(
                 identifier=identifier,
                 normalized_identifier=normalized_identifier,
                 success=success,
-                file_path=file_path,
-                file_size=file_size,
                 source=source,
                 metadata=metadata,
-                title=title,
-                year=year,
-                download_url=download_url,
+                title=fields.get("title"),
+                year=fields.get("year"),
                 download_time=time.time() - start_time,
-                error=error,
-                md_path=md_path,
-                md_success=md_success,
-                md_error=md_error,
                 source_attempts=source_attempts,
-                html_snapshots=html_snapshots,
+                **details,
+            )
+
+        def _failure(error: str, download_url: str | None = None) -> DownloadResult:
+            return _build_result(
+                success=False,
+                download_url=download_url,
+                error=error,
+                html_snapshots=self._persist_html_snapshots(identifier, html_events),
             )
 
         def _collect_html_snapshot(snapshot: dict[str, Any]) -> None:
@@ -328,26 +340,20 @@ class SciHubClient:
         if not download_url:
             error = f"Could not find PDF URL for {normalized_identifier} from any source"
             logger.error(error)
-            return _build_result(
-                success=False,
-                metadata=metadata,
-                source=source,
-                error=error,
-                source_attempts=source_attempts,
-                html_snapshots=self._persist_html_snapshots(identifier, html_events),
-            )
+            return _failure(error)
 
-        progress_state = {"bytes": 0, "total": None}
-        active_download_url = {"url": download_url}
+        progress_bytes = 0
+        progress_total = None
+        active_download_url = download_url
 
         def _handle_progress(bytes_downloaded: int, total_bytes: int | None) -> None:
-            progress_state["bytes"] = bytes_downloaded
-            progress_state["total"] = total_bytes
+            nonlocal progress_bytes, progress_total
+            progress_bytes, progress_total = bytes_downloaded, total_bytes
             if progress_callback:
                 progress_callback(
                     DownloadProgress(
                         identifier=identifier,
-                        url=active_download_url["url"],
+                        url=active_download_url,
                         bytes_downloaded=bytes_downloaded,
                         total_bytes=total_bytes,
                         done=False,
@@ -387,15 +393,7 @@ class SciHubClient:
             if not all_download_candidates:
                 error = f"No valid download URL candidates for {normalized_identifier}"
                 logger.error(error)
-                return _build_result(
-                    success=False,
-                    metadata=metadata,
-                    source=source,
-                    download_url=download_url,
-                    error=error,
-                    source_attempts=source_attempts,
-                    html_snapshots=self._persist_html_snapshots(identifier, html_events),
-                )
+                return _failure(error, download_url)
 
             # Source metadata is cumulative across fallback rounds.  Do not
             # download a URL again when a provider ignores ``exclude_sources``
@@ -437,11 +435,11 @@ class SciHubClient:
             success = False
             error_msg = None
             round_errors: list[tuple[str, str]] = []
-            active_download_url["url"] = download_candidates[0]
+            active_download_url = download_candidates[0]
 
             try:
                 for index, candidate_url in enumerate(download_candidates, start=1):
-                    active_download_url["url"] = candidate_url
+                    active_download_url = candidate_url
                     normalized_candidate = self._normalize_download_candidate(candidate_url)
                     if normalized_candidate:
                         tried_download_urls.add(normalized_candidate)
@@ -472,12 +470,25 @@ class SciHubClient:
                             },
                             html_snapshot_callback=_collect_html_snapshot,
                         )
+                    referer = None
+                    if candidate_source == "Sci-Hub" or is_scihub_host(candidate_url):
+                        sources = getattr(self.source_manager, "sources", None) or {}
+                        for s in sources.values():
+                            if getattr(s, "name", None) == "Sci-Hub":
+                                get_referer = getattr(s, "get_referer_for_url", None)
+                                if callable(get_referer):
+                                    referer = get_referer(candidate_url)
+                                else:
+                                    referer = getattr(s, "last_referer", None)
+                                break
+                    download_kwargs = {"referer": referer} if referer else {}
                     try:
                         try:
                             success, error_msg = self.downloader.download_file(
                                 candidate_url,
                                 output_path,
                                 progress_callback=_handle_progress if progress_callback else None,
+                                **download_kwargs,
                             )
                         except Exception as e:
                             success = False
@@ -530,10 +541,11 @@ class SciHubClient:
                             os.unlink(output_path)
                         success = False
 
-                    if "sci-hub" in candidate_url.lower():
+                    if is_scihub_host(candidate_url):
                         logger.warning("Sci-Hub download failed, invalidating mirror cache")
+                        sources = getattr(self.source_manager, "sources", None) or {}
                         scihub = [
-                            s for s in self.source_manager.sources.values() if s.name == "Sci-Hub"
+                            s for s in sources.values() if getattr(s, "name", None) == "Sci-Hub"
                         ]
                         if scihub:
                             scihub[0].mirror_manager.invalidate_cache()
@@ -581,6 +593,14 @@ class SciHubClient:
                     source_attempts=source_attempts,
                 )
             )
+            # A sequential retry should reach providers that have not run yet.
+            # Avoid replaying exhausted API lookups for the same identifier.
+            if retry_identifier == identifier:
+                attempted_sources.update(
+                    attempt["source"]
+                    for attempt in source_attempts
+                    if attempt.get("status") == "no_result" and attempt.get("source")
+                )
 
             fallback_round += 1
             logger.info(
@@ -606,11 +626,12 @@ class SciHubClient:
                 exclude_sources=attempted_sources if attempted_sources else None,
                 force_sequential=True,
             )
-            download_url, metadata, source, retry_attempts = retry_result
-            if not download_url:
-                break
+            retry_url, retry_metadata, retry_source, retry_attempts = retry_result
             if retry_attempts:
                 source_attempts.extend(retry_attempts)
+            if not retry_url:
+                break
+            download_url, metadata, source = retry_url, retry_metadata, retry_source
 
             if source and source in attempted_sources:
                 # Custom source managers may ignore ``exclude_sources``.  A
@@ -643,9 +664,9 @@ class SciHubClient:
             progress_callback(
                 DownloadProgress(
                     identifier=identifier,
-                    url=active_download_url["url"],
-                    bytes_downloaded=progress_state["bytes"],
-                    total_bytes=progress_state["total"],
+                    url=active_download_url,
+                    bytes_downloaded=progress_bytes,
+                    total_bytes=progress_total,
                     done=True,
                 )
             )
@@ -655,39 +676,21 @@ class SciHubClient:
                 details = "; ".join(f"{url} => {reason}" for url, reason in attempted_errors)
                 error_msg = f"{error_msg}. Tried {len(attempted_errors)} candidate URLs: {details}"
             logger.error(f"Failed to download {normalized_identifier}: {error_msg}")
-            return _build_result(
-                success=False,
-                metadata=metadata,
-                source=source,
-                download_url=active_download_url["url"],
-                error=error_msg,
-                source_attempts=source_attempts,
-                html_snapshots=self._persist_html_snapshots(identifier, html_events),
-            )
-
-        md_path: str | None = None
-        md_success: bool | None = None
-        md_error: str | None = None
-        if self.convert_to_md:
-            try:
-                md_path, md_success, md_error = self._convert_pdf_to_markdown(output_path)
-            except Exception as e:
-                md_success = False
-                md_error = str(e)
+            return _failure(error_msg, active_download_url)
 
         file_size = os.path.getsize(output_path)
+        if self.resume_cache is not None:
+            self.resume_cache.remember(identifier, output_path)
+        md_path, md_success, md_error = self._maybe_convert_pdf(output_path)
         logger.info(f"Successfully downloaded {normalized_identifier} ({file_size} bytes)")
         return _build_result(
             success=True,
             file_path=output_path,
             file_size=file_size,
-            metadata=metadata,
-            source=source,
             download_url=download_url,
             md_path=md_path,
             md_success=md_success,
             md_error=md_error,
-            source_attempts=source_attempts,
         )
 
     def _query_sources_with_identifier_fallback(
@@ -826,15 +829,23 @@ class SciHubClient:
             for attempt in source_attempts:
                 if not isinstance(attempt, dict):
                     continue
-                advertised_raw = attempt.get("pdf_url")
-                if not isinstance(advertised_raw, str):
-                    continue
-                advertised_url = self._normalize_download_candidate(advertised_raw)
-                if advertised_url == normalized_candidate:
+                if normalized_candidate in (
+                    self._normalize_download_candidate(url)
+                    for url in self._attempt_download_urls(attempt)
+                ):
                     advertised_source = attempt.get("source")
                     if isinstance(advertised_source, str) and advertised_source:
                         return advertised_source
         return fallback_source
+
+    @staticmethod
+    def _attempt_download_urls(attempt: dict[str, Any]):
+        primary = attempt.get("pdf_url")
+        if isinstance(primary, str):
+            yield primary
+        alternates = attempt.get("alternate_pdf_urls")
+        if isinstance(alternates, list):
+            yield from (url for url in alternates[:2] if isinstance(url, str))
 
     def _source_names_for_candidates(
         self,
@@ -859,15 +870,12 @@ class SciHubClient:
         for attempt in source_attempts:
             if not isinstance(attempt, dict):
                 continue
-            advertised_raw = attempt.get("pdf_url")
-            if not isinstance(advertised_raw, str):
-                continue
-            advertised_url = self._normalize_download_candidate(advertised_raw)
             advertised_source = attempt.get("source")
-            if (
-                advertised_url in normalized_candidates
-                and isinstance(advertised_source, str)
-                and advertised_source
+            if not isinstance(advertised_source, str) or not advertised_source:
+                continue
+            if any(
+                self._normalize_download_candidate(url) in normalized_candidates
+                for url in self._attempt_download_urls(attempt)
             ):
                 source_names.add(advertised_source)
         return source_names
@@ -880,32 +888,25 @@ class SciHubClient:
         metadata: dict[str, Any] | None,
         source_attempts: list[dict[str, Any]] | None = None,
     ) -> list[str]:
-        """
-        Collect candidate URLs for final file download.
-
-        For CORE results, try additional metadata URLs when the primary URL fails.
-        """
-        seen: set[str] = set()
-        candidates: list[str] = []
+        """Keep all primary links ahead of independent repository copies."""
+        candidates: dict[str, None] = {}
 
         def _add(candidate: Any) -> None:
-            if not isinstance(candidate, str):
-                return
-            cleaned = self._normalize_download_candidate(candidate)
-            if not cleaned or cleaned in seen:
-                return
-            seen.add(cleaned)
-            candidates.append(cleaned)
+            if isinstance(candidate, str) and (
+                url := self._normalize_download_candidate(candidate)
+            ):
+                candidates[url] = None
 
         _add(primary_url)
-        if isinstance(metadata, dict):
-            _add(metadata.get("pdf_url"))
-        if source_attempts:
-            for attempt in source_attempts:
-                if not isinstance(attempt, dict):
-                    continue
-                candidate = attempt.get("pdf_url")
-                _add(candidate)
+        records = [metadata] if isinstance(metadata, dict) else []
+        records.extend(a for a in source_attempts or () if isinstance(a, dict))
+        for record in records:
+            _add(record.get("pdf_url"))
+        for record in records:
+            alternates = record.get("alternate_pdf_urls")
+            if isinstance(alternates, list):
+                for candidate in alternates[:2]:
+                    _add(candidate)
 
         if source == "CORE" and isinstance(metadata, dict):
             for key in ("source_fulltext_urls", "links_download_urls"):
@@ -922,14 +923,10 @@ class SciHubClient:
                         continue
                     _add(item.get("url"))
             _add(metadata.get("core_download_url"))
-        for candidate in self._derive_pmc_fallback_download_candidates(
-            primary_url=primary_url,
-            source=source,
-            fast_fail=self.fast_fail,
-        ):
+        for candidate in self._derive_pmc_fallback_download_candidates(primary_url):
             _add(candidate)
 
-        return candidates
+        return list(candidates)
 
     @staticmethod
     def _normalize_download_candidate(candidate: str) -> str | None:
@@ -969,39 +966,23 @@ class SciHubClient:
         return cleaned
 
     @staticmethod
-    def _derive_pmc_fallback_download_candidates(
-        *, primary_url: str, source: str | None, fast_fail: bool = False
-    ) -> list[str]:
-        """
-        Derive alternate PMC download endpoints for challenge-prone PMC PDF links.
-        """
-        try:
-            parsed = urlparse(primary_url.strip())
-        except ValueError:
+    def _derive_pmc_fallback_download_candidates(primary_url: str) -> list[str]:
+        """Only derive alternate PDF URLs from a recognized PMC article endpoint."""
+        pmc_id = DOIProcessor.extract_pmc_id(primary_url)
+        if not pmc_id:
             return []
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            return []
-
-        host = parsed.netloc.lower()
-        source_name = (source or "").strip().lower()
-        if (
-            source_name not in {"pmc", "europe pmc", "europe pmc oa"}
-            and "pmc.ncbi.nlm.nih.gov" not in host
-            and "ncbi.nlm.nih.gov" not in host
-            and "europepmc.org" not in host
-        ):
-            return []
-
-        match = re.search(r"(PMC\d+)", primary_url, re.IGNORECASE)
-        if not match:
-            return []
-        pmc_id = match.group(1).upper()
-
-        del fast_fail
         return [
             f"https://europepmc.org/backend/ptpmcrender.fcgi?accid={pmc_id}&blobtype=pdf",
             f"https://europepmc.org/articles/{pmc_id}?pdf=render",
         ]
+
+    def _maybe_convert_pdf(self, pdf_path: str) -> tuple[str | None, bool | None, str | None]:
+        if not self.convert_to_md:
+            return None, None, None
+        try:
+            return self._convert_pdf_to_markdown(pdf_path)
+        except Exception as exc:
+            return None, False, str(exc)
 
     def _convert_pdf_to_markdown(self, pdf_path: str) -> tuple[str | None, bool | None, str | None]:
         from .converters.pdf_to_md import MarkdownConvertOptions
@@ -1071,134 +1052,161 @@ class SciHubClient:
         parallel = parallel or settings.parallel
         parallel = max(1, parallel)
 
-        # Read input file
-        try:
-            with open(input_file, encoding="utf-8") as f:
-                lines = f.readlines()
-        except OSError as e:
-            logger.error(f"Error reading input file: {e}")
-            # A missing or unreadable input is a caller error, not an empty batch.
-            # Propagating it lets the CLI return a non-zero exit status instead of
-            # reporting a misleading successful run with zero papers.
-            raise
+        # Parse in a generator so the file itself is never materialized. Cache
+        # repeated lines/identifiers: corpora often contain duplicate records,
+        # and extraction, host checks, and normalization all parse URLs.
+        def _entries():
+            try:
+                with open(input_file, encoding="utf-8") as input_lines:
 
-        # Filter out comments and empty lines, and extract clean identifiers.
-        extracted_entries: list[tuple[str, str]] = []
-        for line in lines:
-            raw_line = (line or "").strip()
-            if not raw_line or raw_line.startswith("#"):
-                continue
-            extracted = extract_identifier_from_line(raw_line)
-            if not extracted:
-                continue
-            extracted_entries.append((raw_line, extracted))
+                    @lru_cache(maxsize=4096)
+                    def _extract(raw_line: str) -> tuple[str, str | None]:
+                        # Reuse the same input string for repeated lines in the result list.
+                        return raw_line, extract_identifier_from_line(raw_line)
 
-        raw_identifiers = [entry[1] for entry in extracted_entries]
-        if self.academic_only:
-            total_before_filter = len(extracted_entries)
+                    for line in input_lines:
+                        raw_line = (line or "").strip()
+                        if not raw_line or raw_line.startswith("#"):
+                            continue
+                        raw_line, identifier = _extract(raw_line)
+                        if identifier:
+                            yield raw_line, identifier
+            except OSError as e:
+                logger.error(f"Error reading input file: {e}")
+                # Preserve the caller-visible error for a missing/unreadable file.
+                raise
 
-            def _should_keep(entry: tuple[str, str]) -> bool:
-                _, identifier = entry
-                if not is_probably_academic_identifier(
-                    identifier,
-                    is_obvious_non_academic_host=self.downloader._is_obvious_non_academic_host,
-                ):
-                    return False
-                return not (self.fast_fail and should_fast_fail_url(identifier, identifier))
+        normalized_groups: dict[str, _BatchGroup] = {}
 
-            extracted_entries = [
-                (original, identifier)
-                for original, identifier in extracted_entries
-                if _should_keep((original, identifier))
-            ]
-            dropped = total_before_filter - len(extracted_entries)
-            logger.info(
-                "Academic-only filter enabled: kept %s/%s identifiers (dropped %s non-academic or non-document URLs)",
-                len(extracted_entries),
-                total_before_filter,
-                dropped,
+        @lru_cache(maxsize=4096)
+        def _normalize(identifier: str) -> tuple[str, str]:
+            return (
+                self.doi_processor.normalize_identifier(identifier),
+                self.doi_processor.normalize_doi(identifier),
             )
-            raw_identifiers = [entry[1] for entry in extracted_entries]
 
-        normalized_groups: dict[str, list[tuple[int, str, str, str]]] = {}
-        for index, (original_identifier, identifier) in enumerate(extracted_entries):
+        @lru_cache(maxsize=4096)
+        def _is_academic(identifier: str) -> bool:
+            return is_probably_academic_identifier(
+                identifier,
+                is_obvious_non_academic_host=self.downloader._is_obvious_non_academic_host,
+            ) and not (self.fast_fail and should_fast_fail_url(identifier, identifier))
+
+        def _store_result(base_result: DownloadResult, entries: list[tuple[int, str, str]]) -> None:
+            # Avoid copy's generic reconstruction overhead for repeated, plain results.
+            attributes = (
+                vars(base_result)
+                if len(entries) > 1 and type(base_result) is DownloadResult
+                else None
+            )
+            fast_copy = attributes is not None and attributes.keys() == _DOWNLOAD_RESULT_FIELDS
+            while entries:
+                index, original_identifier, original_normalized = entries.pop()
+                if fast_copy:
+                    result = object.__new__(DownloadResult)
+                    result.__dict__.update(attributes)
+                else:
+                    result = copy(base_result)
+                result.identifier = original_identifier
+                result.normalized_identifier = original_normalized
+                results[index] = result
+
+        input_count = 0
+        accepted_count = 0
+        dropped_count = 0
+        for original_identifier, identifier in _entries():
+            input_count += 1
+            if self.academic_only and not _is_academic(identifier):
+                dropped_count += 1
+                continue
+            index = accepted_count
+            accepted_count += 1
             # Use a source-aware identity key for batching.  The public
             # ``normalize_doi`` result is still retained per input below so
             # DownloadResult keeps the original URL/DOI semantics, while
             # arXiv and PMC URL/ID variants share one download task.
-            normalized = self.doi_processor.normalize_identifier(identifier)
-            result_normalized = self.doi_processor.normalize_doi(identifier)
-            normalized_groups.setdefault(normalized, []).append(
-                (index, original_identifier, identifier, result_normalized)
-            )
+            normalized, result_normalized = _normalize(identifier)
+            group = normalized_groups.get(normalized)
+            if group is None:
+                # Group keeps only its best download variant and the compact
+                # per-input values needed to reconstruct the public results.
+                group = _BatchGroup(identifier, [])
+                normalized_groups[normalized] = group
+            elif group.representative != identifier:
+                group.representative = select_best_identifier_variant(
+                    [group.representative, identifier]
+                )
+            group.entries.append((index, original_identifier, result_normalized))
 
-        tasks: list[tuple[str, str, list[tuple[int, str, str, str]]]] = []
-        for dedupe_key, entries in normalized_groups.items():
-            variants = [
-                cleaned_identifier for _, _original, cleaned_identifier, _normalized in entries
-            ]
-            representative = select_best_identifier_variant(variants)
-            tasks.append((dedupe_key, representative, entries))
+        if self.academic_only:
+            logger.info(
+                "Academic-only filter enabled: kept %s/%s identifiers (dropped %s non-academic or non-document URLs)",
+                accepted_count,
+                input_count,
+                dropped_count,
+            )
 
         logger.info(
             "Found %s papers to download (%s unique after normalization)",
-            len(extracted_entries),
-            len(tasks),
+            accepted_count,
+            len(normalized_groups),
         )
 
-        unique_results: list[DownloadResult | None] = [None] * len(tasks)
+        # Keep a compact ordered work list instead of retaining the lookup
+        # dictionary while downloads and the full result set are in memory.
+        groups = deque(normalized_groups.values())
+        group_count = len(groups)
+        del normalized_groups
+        _normalize.cache_clear()
+        _is_academic.cache_clear()
+        del _normalize, _is_academic
 
-        if parallel == 1 or len(tasks) <= 1:
-            for i, (_normalized, identifier, _entries) in enumerate(tasks):
-                logger.info(f"Processing {i + 1}/{len(tasks)}: {identifier}")
-                unique_results[i] = self.download_paper(
-                    identifier, progress_callback=progress_callback
+        results: list[DownloadResult | None] = [None] * accepted_count
+
+        if parallel == 1 or group_count <= 1:
+            for i in range(group_count):
+                group = groups.popleft()
+                logger.info(f"Processing {i + 1}/{group_count}: {group.representative}")
+                base_result = self.download_paper(
+                    group.representative, progress_callback=progress_callback
                 )
+                _store_result(base_result, group.entries)
 
-                # Add a small delay between sequential downloads
-                if i < len(tasks) - 1:
-                    time.sleep(2)
         else:
-            from concurrent.futures import ThreadPoolExecutor, as_completed
+            from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
-            workers = min(parallel, len(tasks))
-            logger.info(f"Downloading {len(tasks)} unique papers with {workers} workers")
+            workers = min(parallel, group_count)
+            logger.info(f"Downloading {group_count} unique papers with {workers} workers")
 
-            def _download_one(index: int, identifier: str) -> tuple[int, DownloadResult]:
-                return index, self.download_paper(identifier, progress_callback=progress_callback)
+            def _download_one(group: _BatchGroup) -> DownloadResult:
+                return self.download_paper(
+                    group.representative, progress_callback=progress_callback
+                )
 
             with ThreadPoolExecutor(max_workers=workers) as executor:
-                future_to_index = {
-                    executor.submit(_download_one, index, identifier): index
-                    for index, (_normalized, identifier, _entries) in enumerate(tasks)
-                }
-                for future in as_completed(future_to_index):
-                    index, result = future.result()
-                    unique_results[index] = result
+                pending = {}
+                window_size = workers * 2
+                while True:
+                    while len(pending) < window_size and groups:
+                        group = groups.popleft()
+                        pending[executor.submit(_download_one, group)] = group
+                    if not pending:
+                        break
+                    completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in completed:
+                        group = pending.pop(future)
+                        base_result = future.result()
+                        _store_result(base_result, group.entries)
 
-        results: list[DownloadResult | None] = [None] * len(raw_identifiers)
-        for task_index, (_dedupe_key, _representative, entries) in enumerate(tasks):
-            base_result = unique_results[task_index]
-            if base_result is None:
-                continue
-            for (
-                original_index,
-                original_identifier,
-                _cleaned_identifier,
-                original_normalized,
-            ) in entries:
-                results[original_index] = replace(
-                    base_result,
-                    identifier=original_identifier,
-                    normalized_identifier=original_normalized,
-                )
+        # Every accepted input belongs to exactly one group, and each group is
+        # stored once above. The cast documents that invariant without copying
+        # the result array or checking each slot at runtime.
+        final_results = cast(list[DownloadResult], results)
 
-        results = [result for result in results if result is not None]
+        successful = sum(1 for result in final_results if result.success)
+        logger.info(f"Downloaded {successful}/{accepted_count} papers")
 
-        successful = sum(1 for result in results if result.success)
-        logger.info(f"Downloaded {successful}/{len(raw_identifiers)} papers")
-
-        return results
+        return final_results
 
     def _resolve_sciencedirect_pii_to_doi(self, identifier: str) -> str | None:
         parsed = urlparse(identifier or "")

@@ -8,22 +8,22 @@
 
 - **多数据源支持**: 智能路由多个下载源
   - **OpenAlex**: 开放获取元数据与全文链接发现（无需邮箱）
+  - **PMC Open Data** 根据 DOI 或 PMCID 核对当前版本并查找开放获取的 PDF
   - **Europe PMC**: 生物医学 OA 全文链接（无需邮箱）
   - **OpenAIRE**: 在更快的 OA 来源之后顺序查询的仓储链接备选源（无需邮箱）
   - **arXiv**: 预印本优先 (免费,无需 API key)
   - **Unpaywall**: 开放获取论文 (需要邮箱)
-  - **Sci-Hub**: 可选的历史论文备选源（使用内置镜像列表，或 `--mirror` 指定的镜像）
+  - **Sci-Hub**: 历史论文备选源，使用内置的维护镜像列表（或 `--mirror` 指定的镜像）；可用 `--no-scihub` 关闭
   - **CORE**: 额外的开放获取备选（默认关闭，可用 `--enable-core` 开启）
 - **智能年份路由**:
   - 2021年前论文: 先 OA 源，再尝试内置的 Sci-Hub 镜像
-  - 2021年后论文: 仅 OA 源 (跳过 Sci-Hub)
+  - 2021 年及以后发表的论文: 仅 OA 源 (跳过 Sci-Hub)
 - **并行源查询**: 快源并行查询，慢源作为兜底
-- **论文级镜像检查**: 针对具体论文页面和 PDF 链接验证用户提供的镜像
+- **论文级镜像检查**: 检查指定论文页面能否返回 PDF 或下载链接
 - **智能元数据缓存**: 避免跨源重复 API 调用
 - **智能回退**: 主要来源失败时自动尝试备用来源
 - **灵活输入**: 支持 DOI、arXiv ID，以及 URL（doi.org、直链PDF、PMC文章页、开放获取落地页自动提取PDF等）
 - 支持从文本文件批量处理
-- 使用前验证显式指定的镜像
 - 可自定义输出目录
 - 完善的错误处理和重试机制
 - PDF验证 (拒绝HTML文件)
@@ -39,6 +39,7 @@
 
 ### v0.7.1
 
+- 同步上游 `Oxidane-bot/scihub-cli` v0.6.0–v0.6.2：Lexbor HTML 解析、`--resume`、`sci.bban.top` 的按 URL Referer 追踪、Cloudflare Turnstile 拦截页识别、`scihub_verified=1` Cookie、备用开放获取副本、PMC Open Data，以及斜杠 DOI 镜像默认值（`SCIHUB_DOI_URL_STYLE=at` 可恢复旧的 `@` 形式）
 - 新增 Mistral Vibe 支持：`vibe mcp add scihub --transport stdio --command uvx ...` 可在本地注册
   服务器，`scihub-cli skill install --target mistral-vibe` 可把内置 Skill 安装到 `~/.vibe/skills/`
 - 新增 Streamable HTTP 传输（`--transport streamable-http` / `MCP_TRANSPORT`），让仅支持远程的宿主
@@ -59,6 +60,17 @@
   持久化配置文件应对挑战页，并在落盘前把文件绑定到所请求的 DOI
 - 新增 extras：`[mcp]`（MCP SDK + PyMuPDF）与 `[browser]`（playwright，使用系统 Chrome）
 
+### v0.6.2
+
+- 下载 `sci.bban.top` 等 Sci-Hub 托管的 PDF 时自动转发对应文章页的 `Referer`（支持并发批处理下的按 URL 线程安全追踪），并在 `bban.top` 下载失败时使镜像缓存失效。
+- 将 Sci-Hub 镜像上的 Cloudflare Turnstile 验证页识别为拦截页、拒绝指向当前页面自身的重定向链接，并在请求 `sci-hub.*` 页面时附带 `scihub_verified=1` Cookie。
+
+### v0.6.1
+
+- OpenAlex 和 Unpaywall 各自最多保留两个来自不同主机的开放 PDF 副本。下载时跳过重复链接，忽略返回的 DOI 与请求不一致的记录。
+- 批量处理重复输入时减少内存占用，保留输入顺序，每条输入仍有独立结果。
+- 多个来源复用元数据查询逻辑，HTML 解析减少重复扫描。
+
 ### v0.6.0
 
 - 内置经过维护的 Sci-Hub 镜像列表，并在使用前做论文级检查；仅首页返回 HTTP 200 的镜像会被拒绝
@@ -67,6 +79,12 @@
 - 拒绝部分镜像在未命中时返回的通用 "Sci-Hub tokenomics" 占位 PDF，此前会因此产出并非目标论文的成批文件
 - 新增 `--only-scihub`，只走 Sci-Hub，跳过所有开放获取来源
 - 为挑战识别、工作量证明求解与占位文件拒收补充了单元测试
+- 用 Lexbor 解析 HTML，一次提取 PMC 元数据和 PDF 链接，跳过指回文章本身或验证页的链接。
+- 批处理逐行读取输入，限制同时排队的任务数，并逐条写入失败报告。单线程下载沿用各主机的请求间隔，取消每篇之间固定的两秒等待。
+- 支持用 `--resume` 复用已校验的本地 PDF。普通 DOI 查询只在需要按年份决定是否尝试备选来源时才查询年份。
+- 接入 [PMC Open Data](https://pmc.ncbi.nlm.nih.gov/tools/cloud/)，按当前版本查找开放获取的论文。OpenAIRE 查询迁移至 [Graph API](https://graph.openaire.eu/docs/apis/graph-api/searching-entities/filtering-search-results/)。
+- 旧式 arXiv 编号和 [arXiv 分配的 DOI](https://info.arxiv.org/help/doi.html) 使用统一的下载流程，PDF 直链跳过元数据查询。
+- 恢复早期论文和年份未知论文的默认镜像。使用 `--no-scihub` 可关闭该来源和镜像检查。
 
 ### v0.5.4
 
@@ -269,10 +287,26 @@ uv run python -m scihub_cli 输入文件.txt
 
 其中`输入文件.txt`是包含 DOI / arXiv ID / URL 的文本文件，每行一个。
 
+### 继续上次的批量下载
+
+首次下载和后续重跑都加上 `--resume`，使用同一个输出目录。
+
+```bash
+scihub-cli papers.txt -o research/papers --resume
+```
+
+成功下载后，程序在输出目录的 `.scihub-cli-resume/` 下写入校验记录。重跑时，只有输入标识符匹配、PDF 大小和 SHA-256 校验都通过，才会复用该文件。上次失败、文件缺失或校验未通过的条目会重新下载。`--to-md` 仍按原设置执行。
+
+复用时不会检查远端是否更新。需要获取最新版本时，省略 `--resume` 即可。默认下载会保留已有文件，并给重名的新文件加上编号。
+
 ### 输入文件格式
 
 ```
 # 以井号开头的行为注释
+arXiv:1202.2745v1
+hep-th/9901001
+10.48550/arXiv.2005.14165
+PMC6505544
 10.1038/s41586-020-2649-2
 https://files.eric.ed.gov/fulltext/EJ1358705.pdf
 https://pmc.ncbi.nlm.nih.gov/articles/PMC6505544/
@@ -288,7 +322,7 @@ https://pmc.ncbi.nlm.nih.gov/articles/PMC6505544/
 scihub-cli papers.txt --email your-email@university.edu
 ```
 
-邮箱会保存到 `~/.scihub-cli/config.json`，仅用于 Unpaywall 的速率限制，不会跟踪。
+邮箱会保存到 `~/.scihub-cli/config.json`。除了 Unpaywall，OpenAlex 和 Crossref 请求也可能包含该邮箱。
 
 在 POSIX 系统上，配置目录默认权限为 `0700`，配置文件为 `0600`。单个
 下载文件默认限制为 100 MiB；可通过设置正整数环境变量
@@ -298,17 +332,16 @@ Sci-Hub 镜像以内置的维护列表形式提供（`scihub_cli/config/mirrors.
 HTTP 200 不能证明可用，因此每个镜像都会经过论文级检查（要求具体 PDF 链接）后才会使用，
 该检查同时会解开镜像的 ALTCHA 验证页。若镜像在未命中时返回通用的
 "Sci-Hub tokenomics" 占位 PDF，该文件会被拒收并改试下一个来源。使用 `--mirror https://...`
-可为本轮额外指定镜像，`--only-scihub` 可完全跳过开放获取来源。
-页面并要求存在明确的 PDF/下载链接；必要时可用 `SCIHUB_MIRROR_PROBE_DOI`
+可为本轮额外指定镜像（与 `--no-scihub` 互斥，后者关闭该来源及其镜像检查），
+`--only-scihub` 可完全跳过开放获取来源；必要时可用 `SCIHUB_MIRROR_PROBE_DOI`
 指定用于健康检查的 DOI。
 
 ### 命令行选项
 
 ```
-用法: scihub-cli [-h] [-o OUTPUT] [-m MIRROR] [-t TIMEOUT] [-r RETRIES] [-p PARALLEL]
-                 [--enable-core] [--fast-fail] [--no-fast-fail] [--academic-only]
-                 [--no-academic-only]
-                 [--email EMAIL] [-v] [--version] 输入文件
+用法: scihub-cli [-h] [-o OUTPUT] [--resume] [-m MIRROR | --no-scihub] [-t TIMEOUT] [-r RETRIES] [-p PARALLEL]
+                  [--enable-core] [--only-scihub] [--fast-fail] [--no-fast-fail] [--academic-only]
+                  [--no-academic-only] [--email EMAIL] [-v] [--version] 输入文件
 
 从多个开放获取来源批量下载学术论文，并可选使用 Sci-Hub 备选源。
 
@@ -319,8 +352,10 @@ HTTP 200 不能证明可用，因此每个镜像都会经过论文级检查（�
   -h, --help            显示帮助信息并退出
   -o OUTPUT, --output OUTPUT
                         PDF文件的输出目录（默认: ./downloads）
-  -m MIRROR, --mirror MIRROR
-                        指定要使用的Sci-Hub镜像站点
+  --resume              校验并复用同一输出目录中先前用 --resume 下载的 PDF
+  -m MIRROR, --mirror MIRROR, --scihub-mirror MIRROR
+                        指定镜像以替换默认列表，多个地址用逗号分隔
+  --no-scihub           本次运行关闭 Sci-Hub 来源和镜像检查
   -t TIMEOUT, --timeout TIMEOUT
                         请求超时时间（秒）（默认: 15）
  -r RETRIES, --retries RETRIES
@@ -340,6 +375,7 @@ HTTP 200 不能证明可用，因此每个镜像都会经过论文级检查（�
   --trace-html-max-chars TRACE_HTML_MAX_CHARS
                         每个 HTML 快照的最大字符数（默认: 2000000）
   --enable-core         启用 CORE 来源查询（默认关闭，避免限流导致变慢）
+  --only-scihub         只尝试 Sci-Hub，跳过 OpenAlex/Unpaywall/Europe PMC/arXiv/OpenAIRE 查询
   --fast-fail           永久失败时跳过 bypass 和 HTML 恢复（默认开启）
   --no-fast-fail        允许较慢的 bypass 和 HTML 恢复
   --download-deadline DOWNLOAD_DEADLINE
@@ -385,8 +421,8 @@ scihub-cli --enable-core papers.txt
 # 指定输出目录
 scihub-cli -o research/papers papers.txt
 
-# 使用用户提供的镜像站点（使用前会进行论文级检查）
-scihub-cli -m https://sci-hub.se papers.txt
+# 用混合样本复测，关闭 Sci-Hub
+uv run --locked scihub-cli docs/sample_oa_identifiers.txt --no-scihub -o downloads/oa
 
 # 增加详细度
 scihub-cli -v papers.txt
@@ -399,19 +435,19 @@ uvx scihub-cli papers.txt
 
 该工具采用“多来源查找 + 自动回退”的方式：
 
-1. 读取输入文件（支持 DOI、arXiv ID、URL）
-2. （可选）通过 Crossref 获取发表年份，用于智能路由
-3. 按路由策略查询多个来源获取 PDF 链接与元数据：
-   - 2021 年前：先快速 OA 来源，再 OpenAIRE，最后尝试可用的 Sci-Hub 镜像
-   - 2021 年后：先快速 OA 来源，再 OpenAIRE（跳过 Sci-Hub）
-   - 年份未知：先快速 OA 来源，再 OpenAIRE，最后尝试可用的 Sci-Hub 镜像
+1. 逐行读取 DOI、arXiv ID 和 URL，合并等价标识符，按原始顺序返回每条输入的结果。
+2. 优先处理直链及仓储标识符。普通 DOI 先查询开放获取来源，然后尝试 OpenAIRE。
+3. 只有年份会影响后备来源的选择时，才读取缓存的发表年份，必要时再查询 Crossref。默认仅对 2021 年前或年份未知的论文尝试 Sci-Hub。使用 `--no-scihub` 可省去这一步。
 4. 下载 PDF、校验文件有效性（拒绝 HTML）、按元数据生成文件名（如 `[YYYY] - [Title].pdf`）
+
+[混合样本](docs/sample_oa_identifiers.txt) 包含 28 条输入，其中保留了未能解析的条目。
+如有失败，可在输出目录的 `download-report.json` 中查看各来源的尝试记录。
 
 ## 限制
 
 - 并非所有论文都能从这些来源获取到 PDF
 - Unpaywall/CORE 只覆盖开放获取（OA）内容
-- Sci-Hub 镜像经常变化，项目当前不提供默认镜像
+- 镜像可用性经常变化，内置镜像也可能失效
 - 部分出版商可能会限制自动化下载
 - `r.jina.ai` 回退不会携带 query 参数，因此依赖 query 参数的页面可能无法恢复
 - 100 MiB 的单文件上限用于防止意外的无界下载；大文件可通过 `SCIHUB_MAX_FILE_SIZE` 调整
@@ -565,6 +601,17 @@ SCIHUB_CLI_RUN_INTEGRATION=1 uv run pytest -q -m e2e
 - ✅ **下载功能**：网络测试显式开启后才检查真实提供方
 - ✅ **元数据提取**：测试论文元数据解析和文件名生成
 - ✅ **安装**：验证正确的包安装和CLI可用性
+
+### 离线性能测试
+
+在 Linux 或 macOS 上进入源码目录，运行以下命令。
+
+```bash
+uv run --locked python scripts/benchmark_performance.py --count 100000 --repeats 3
+```
+
+加上 `--baseline /path/to/older/checkout` 可用同一解释器对比两个版本。脚本测试命令行启动、模拟失败报告写入，以及三种 DOI 清单的处理速度，分别为全部重复、混合重复和全部唯一。
+批量下载使用本地模拟结果，计时不含实际网络请求。每次测量使用独立进程，表格展示耗时和进程峰值常驻内存（MiB）的中位数。
 
 ### 测试覆盖范围
 

@@ -8,22 +8,22 @@ A command-line tool for batch downloading academic papers with multi-source supp
 
 - **Multi-Source Support**: Intelligently routes downloads across multiple sources
   - **OpenAlex**: OA metadata + full-text link discovery (no email required)
+  - **PMC Open Data** checks the current version and open-access PDF for a DOI or PMCID
   - **Europe PMC**: OA full-text links for biomedical literature (no email required)
   - **OpenAIRE**: Repository-link fallback after faster OA sources (no email required)
   - **arXiv**: Prioritized for preprints (free, no API key needed)
   - **Unpaywall**: For open access papers (requires email)
-  - **Sci-Hub**: Optional fallback for older papers, using the curated mirror list (or one supplied with `--mirror`)
+  - **Sci-Hub**: Fallback for older papers, using the curated mirror list (or one supplied with `--mirror`); disable it with `--no-scihub`
   - **CORE**: Additional OA fallback (disabled by default; opt in with `--enable-core`)
 - **Smart Year-Based Routing**:
   - Papers before 2021: OA sources first, optional Sci-Hub fallback
   - Papers 2021+: OA sources only (skip Sci-Hub)
 - **Parallel Source Querying**: Fast sources queried in parallel with slow-source fallback
-- **Article-Specific Mirror Testing**: Validates a supplied mirror against an article page and PDF link
+- **Article-Specific Mirror Testing**: Checks a probe article for a PDF or a download link
 - **Smart Metadata Caching**: Avoids redundant API calls across sources
 - **Smart Fallback**: Automatically tries alternative sources if primary fails
 - **Flexible Input**: Download papers using DOIs, arXiv IDs, or URLs
 - Batch processing from a text file
-- Validates explicitly supplied mirrors before using them
 - Customizable output directory
 - Robust error handling and retries
 - PDF validation (rejects HTML files)
@@ -39,6 +39,10 @@ A command-line tool for batch downloading academic papers with multi-source supp
 
 ### v0.7.1
 
+- Synced upstream `Oxidane-bot/scihub-cli` v0.6.0–v0.6.2: Lexbor HTML parsing, `--resume`,
+  per-URL `Referer` tracking for `sci.bban.top`, Cloudflare Turnstile block-page detection,
+  the `scihub_verified=1` cookie, alternate open-access copies, PMC Open Data, and the
+  slash-DOI mirror defaults (`SCIHUB_DOI_URL_STYLE=at` restores the legacy `@` form)
 - Added Mistral Vibe support: `vibe mcp add scihub --transport stdio --command uvx ...` registers the
   server locally, and `scihub-cli skill install --target mistral-vibe` installs the bundled Skill
   into `~/.vibe/skills/`
@@ -63,6 +67,17 @@ A command-line tool for batch downloading academic papers with multi-source supp
   the requested DOI before saving it
 - New extras: `[mcp]` (MCP SDK + PyMuPDF) and `[browser]` (playwright; uses system Chrome)
 
+### v0.6.2
+
+- Forward the Sci-Hub article-page `Referer` when downloading PDFs hosted on `sci.bban.top` and other Sci-Hub hosts, using thread-safe per-URL referer tracking and invalidating mirror caches when `bban.top` downloads fail.
+- Detect Cloudflare Turnstile interstitials on Sci-Hub mirrors as block pages, reject self-redirect download links, and send the `scihub_verified=1` cookie on `sci-hub.*` page requests.
+
+### v0.6.1
+
+- OpenAlex and Unpaywall now retain up to two additional open PDF copies per source on separate hosts. The client skips duplicate URLs and rejects provider responses that report a different DOI.
+- Batches with repeated inputs use less memory while preserving input order and a separate result for each entry.
+- Shared metadata lookups and HTML parsing reduce duplicate work across providers.
+
 ### v0.6.0
 
 - Added a curated Sci-Hub mirror list that is validated with an article-level check before use;
@@ -73,6 +88,12 @@ A command-line tool for batch downloading academic papers with multi-source supp
   which previously produced batches of files that were not the requested article
 - Added `--only-scihub` to route a batch through Sci-Hub only, skipping every open-access source
 - Added unit tests for challenge detection, proof-of-work solving, and placeholder rejection
+- Parse HTML with Lexbor, extract PMC metadata and PDF links in one pass, and skip links that lead back to the article or to a verification page.
+- Read input line by line, cap the number of queued downloads and stream failure reports. Sequential downloads use per-host throttling without a fixed two-second pause between papers.
+- Added `--resume` to reuse verified local PDFs. DOI lookups now resolve the publication year only when it affects fallback routing.
+- Added [PMC Open Data](https://pmc.ncbi.nlm.nih.gov/tools/cloud/) for current open copies and moved OpenAIRE lookups to the [Graph API](https://graph.openaire.eu/docs/apis/graph-api/searching-entities/filtering-search-results/).
+- Unified legacy arXiv IDs and [arXiv-assigned DOIs](https://info.arxiv.org/help/doi.html) with the standard arXiv download path. Direct PDF links skip metadata requests.
+- Restored default mirrors for older or undated papers. Use `--no-scihub` to skip that source and its mirror checks.
 
 ### v0.5.4
 
@@ -393,11 +414,28 @@ uv run python -m scihub_cli input_file.txt
 
 Where `input_file.txt` is a text file containing DOIs or paper URLs, one per line.
 
+### Resume a batch
+
+Use `--resume` on the first run and on subsequent runs with the same output directory.
+
+```bash
+scihub-cli papers.txt -o research/papers --resume
+```
+
+Each successful download saves a verification record under `.scihub-cli-resume/` in the output directory.
+On the next run, the client checks the input identifier, PDF size and SHA-256 digest before reusing a local file.
+Failed entries, missing files and files that fail verification go through the normal download process.
+Markdown conversion still follows your `--to-md` settings.
+
+Reusing a PDF skips remote update checks. Omit `--resume` to fetch a fresh copy.
+The default behavior keeps existing files and adds a numeric suffix when names collide.
+
 ### Input File Format
 
 Create a text file with one identifier per line. Supports:
 - **DOIs**: `10.1038/nature12373`
-- **arXiv IDs**: `2301.12345` or `arxiv:2401.00001`
+- **arXiv IDs and DOIs** include `2301.12345`, `arxiv:2401.00001v2`, `hep-th/9901001` and `10.48550/arXiv.2005.14165`
+- **PMC IDs** include `PMC6505544`
 - **URLs**:
   - DOI URLs: `https://doi.org/10.1126/science.abc1234`
   - Direct PDF URLs: `https://files.eric.ed.gov/fulltext/EJ1358705.pdf`
@@ -424,17 +462,23 @@ Set an email if you want Unpaywall open-access lookup. If no email is provided, 
 scihub-cli papers.txt --email your-email@university.edu
 ```
 
-The email is saved to `~/.scihub-cli/config.json` and sent only to Unpaywall for rate limiting (not tracking).
+The CLI saves the email in `~/.scihub-cli/config.json`. It can also be included in OpenAlex and Crossref requests.
 
 ### Command-Line Options
 
 ```
-usage: scihub-cli [-h] [-o OUTPUT] [-m MIRROR] [-t TIMEOUT] [-r RETRIES] [-p PARALLEL]
-                  [--enable-core] [--only-scihub] [--fast-fail] [--no-fast-fail]
-                  [--academic-only] [--no-academic-only]
-                  [--email EMAIL] [-v] [--version] input_file
+usage: scihub-cli [-h] [-o OUTPUT] [-m MIRROR | --no-scihub] [-t TIMEOUT]
+                  [-r RETRIES] [-p PARALLEL] [--to-md] [--md-output MD_OUTPUT]
+                  [--md-backend MD_BACKEND] [--md-overwrite] [--md-warn-only]
+                  [--trace-html] [--trace-html-dir TRACE_HTML_DIR]
+                  [--trace-html-max-chars TRACE_HTML_MAX_CHARS]
+                  [--enable-core] [--only-scihub] [--fast-fail]
+                  [--no-fast-fail] [--download-deadline DOWNLOAD_DEADLINE]
+                  [--academic-only] [--no-academic-only] [--email EMAIL]
+                  [--resume] [-v] [--version]
+                  input_file
 
-Download academic papers from multiple open-access sources, with optional Sci-Hub fallback.
+Multi-source academic paper downloader.
 
 positional arguments:
   input_file            Text file containing DOIs or URLs (one per line)
@@ -442,38 +486,60 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -o OUTPUT, --output OUTPUT
-                        Output directory for downloaded PDFs (default: ./downloads)
-  -m MIRROR, --mirror MIRROR
-                        Specific Sci-Hub mirror to use
-  --only-scihub         Try Sci-Hub only (skip OpenAlex/Unpaywall/Europe PMC/arXiv/OpenAIRE probes)
+                        Output directory for downloaded PDFs (default:
+                        ./downloads)
+  -m MIRROR, --mirror MIRROR, --scihub-mirror MIRROR
+                        Specific Sci-Hub mirror(s) to use, e.g. https://sci-
+                        hub.ren. Separate several mirrors with commas to keep
+                        a fallback chain.
+  --no-scihub           Disable the Sci-Hub source and its mirror checks for
+                        this run
   -t TIMEOUT, --timeout TIMEOUT
                         Request timeout in seconds (default: 15)
   -r RETRIES, --retries RETRIES
                         Number of retries for failed downloads (default: 3)
   -p PARALLEL, --parallel PARALLEL
                         Number of parallel downloads (threads) (default: 4)
-  --to-md              Convert downloaded PDFs to Markdown
+  --to-md               Convert downloaded PDFs to Markdown
   --md-output MD_OUTPUT
-                        Output directory for generated Markdown (default: <pdf_output>/md)
+                        Output directory for generated Markdown (default:
+                        <pdf_output>/md)
   --md-backend MD_BACKEND
                         Markdown conversion backend (default: pymupdf4llm)
   --md-overwrite        Overwrite existing Markdown files
   --md-warn-only        Do not fail the run if Markdown conversion fails
-  --trace-html          Capture and persist HTML snapshots for failed downloads
+  --trace-html          Capture and persist HTML snapshots for failed
+                        downloads
   --trace-html-dir TRACE_HTML_DIR
-                        Directory for HTML snapshots (default: <output>/trace-html)
+                        Directory for HTML snapshots (default: <output>/trace-
+                        html)
   --trace-html-max-chars TRACE_HTML_MAX_CHARS
-                        Maximum characters per HTML snapshot file (default: 2000000)
-  --enable-core         Enable CORE source lookups (disabled by default to avoid rate-limit slowdown)
-  --fast-fail           Skip bypass and HTML recovery on permanent failures (default)
-  --no-fast-fail        Allow slower bypass and HTML recovery attempts
+                        Maximum characters per HTML snapshot file (default:
+                        2000000)
+  --enable-core         Enable CORE source lookups (disabled by default to
+                        avoid rate-limit slowdown)
+  --only-scihub         Try Sci-Hub only (skip OpenAlex/Unpaywall/Europe
+                        PMC/arXiv/OpenAIRE probes)
+  --fast-fail           Enable fast-fail profile (default): skip expensive
+                        bypass/recovery on permanent failures for better
+                        throughput
+  --no-fast-fail        Disable fast-fail profile and allow slower but more
+                        aggressive recovery behavior
   --download-deadline DOWNLOAD_DEADLINE
                         Hard per-attempt download deadline in seconds
-  --academic-only       Filter out obvious non-academic URLs before downloading (default)
-  --no-academic-only    Disable academic-only filtering and process all input URLs
+                        (overrides auto profile)
+  --academic-only       Filter out obvious non-academic URLs before
+                        downloading (default)
+  --no-academic-only    Disable academic-only filtering and process all input
+                        URLs
   --email EMAIL         Email for Unpaywall API (saves to config file)
+  --resume              Reuse previously downloaded, verified PDFs from this
+                        output directory
   -v, --verbose         Enable verbose logging
   --version             show program's version number and exit
+
+v0.7.1 - Sources: OpenAlex, PMC Open Data, Europe PMC, OpenAIRE, Unpaywall,
+arXiv, CORE, Sci-Hub | Features: intelligent routing
 ```
 
 ### Configuration
@@ -498,7 +564,8 @@ article-level check that requires a concrete PDF link before it is used, and the
 check also clears the mirror's ALTCHA proof-of-work page. If a mirror answers a
 miss with the generic "Sci-Hub tokenomics" placeholder PDF, the file is rejected
 and the next source is tried. Use `--mirror https://...` to supply one extra
-mirror for a run, `--only-scihub` to skip the open-access sources entirely, and
+mirror for a run (mutually exclusive with `--no-scihub`, which disables this
+source entirely), `--only-scihub` to skip the open-access sources entirely, and
 `SCIHUB_MIRROR_PROBE_DOI` to choose a different probe DOI.
 
 ### Examples
@@ -535,8 +602,8 @@ scihub-cli --enable-core papers.txt
 # Specify output directory
 scihub-cli -o research/papers papers.txt
 
-# Use a user-supplied mirror (it is article-checked before use)
-scihub-cli -m https://sci-hub.se papers.txt
+# Run the mixed sample without Sci-Hub
+uv run --locked scihub-cli docs/sample_oa_identifiers.txt --no-scihub -o downloads/oa
 
 # Increase verbosity
 scihub-cli -v papers.txt
@@ -546,12 +613,12 @@ scihub-cli -v papers.txt
 
 The tool uses intelligent multi-source routing:
 
-1. **Year Detection**: Queries Crossref API to determine publication year
-2. **Smart Routing**:
-   - Papers before 2021 → Try fast OA sources, then OpenAIRE, then the curated Sci-Hub mirrors
-   - Papers 2021+ → Try fast OA sources, then OpenAIRE (skip Sci-Hub)
-   - Unknown year → Try fast OA sources, then OpenAIRE, then the curated Sci-Hub mirrors
-3. **Download Process**:
+1. Read identifiers line by line, group equivalent inputs and return results in input order.
+2. Handle direct links and repository identifiers first. For ordinary DOIs, try the fast open-access sources, then OpenAIRE.
+3. If the publication year affects fallback routing, check cached metadata before querying Crossref.
+   By default, only papers from before 2021 or with an unknown year proceed to the curated Sci-Hub
+   mirrors. Use `--no-scihub` to skip this step, or `--only-scihub` to try nothing else.
+4. Download and validate the file.
    - Get PDF URL from selected source
    - Download with progress tracking
    - Validate PDF (reject HTML files)
@@ -559,7 +626,7 @@ The tool uses intelligent multi-source routing:
 
 ### Why Multi-Source?
 
-- **Sci-Hub**: A conditional fallback for older literature; no mirror is shipped as a verified default
+- **Sci-Hub**: A fallback for older or undated papers when an available mirror passes the article check
 - **Unpaywall**: Open-access discovery that requires an email address
 - **Combined**: OA-first routing with optional, article-checked Sci-Hub fallback
 
@@ -571,7 +638,12 @@ The tool automatically adapts HTTP headers for different publishers:
 
 ## Coverage and Success Rates
 
-There is no maintained success-rate benchmark for this project. Results vary
+OpenAlex and Unpaywall can each return up to two extra PDF links from distinct
+open repositories. The client tries the primary links first and skips duplicate
+URLs. If a provider reports a different DOI, the client discards that response.
+
+The [sample list](docs/sample_oa_identifiers.txt) includes 28 inputs and retains unresolved cases.
+Check `download-report.json` in the output directory when a run has failures. Results vary
 with the identifier, publication date, OA availability, provider rate limits,
 network conditions, and whether the curated Sci-Hub mirrors or an Unpaywall email
 work for the identifier. The project does not promise a fixed percentage.
@@ -645,6 +717,19 @@ SCIHUB_CLI_RUN_NETWORK_TESTS=1 uv run pytest -q -m integration
 # Run the installed-package E2E suite after building/installing the wheel
 SCIHUB_CLI_RUN_INTEGRATION=1 uv run pytest -q -m e2e
 ```
+
+### Offline performance measurements
+
+On Linux or macOS, run the following from the source checkout.
+
+```bash
+uv run --locked python scripts/benchmark_performance.py --count 100000 --repeats 3
+```
+
+Add `--baseline /path/to/older/checkout` to compare both revisions with the same interpreter.
+The script measures startup, writing a synthetic failure report and processing repeated, mixed and unique DOI lists.
+It substitutes a local result for each download, so batch timing excludes network traffic.
+Each measurement uses a fresh process. The table reports median times and median peak resident memory (MiB).
 
 ### Test Coverage
 

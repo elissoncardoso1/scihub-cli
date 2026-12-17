@@ -232,8 +232,13 @@ class MirrorManager:
         """
         del allow_403  # A protected home/article page is not a verified mirror.
         # New-generation mirrors (verified 2026-10-02) serve the article page
-        # for the raw slash DOI; the legacy "@" form returns a block page.
-        for doi_path in (self.probe_doi, DOIProcessor.format_doi_for_url(self.probe_doi)):
+        # for the raw slash DOI; the legacy "@" form returns a block page.  The
+        # raw and formatted forms are the same string under the default style,
+        # so probe each distinct candidate once (both when SCIHUB_DOI_URL_STYLE=at).
+        candidates = dict.fromkeys(
+            (self.probe_doi, DOIProcessor.format_doi_for_url(self.probe_doi))
+        )
+        for doi_path in candidates:
             article_url = self._build_healthcheck_url(mirror, doi_path)
             if self._probe_article_url(mirror, article_url):
                 return True
@@ -282,7 +287,7 @@ class MirrorManager:
             if ContentParser._looks_like_scihub_block_page(html):
                 logger.warning(f"BLOCKED: {mirror} returned a block page for {self.probe_doi}")
                 return False
-            candidate = ContentParser().extract_download_url(html, mirror)
+            candidate = ContentParser().extract_download_url(html, mirror, article_url=article_url)
             if not candidate or not self._looks_like_pdf_candidate(candidate):
                 logger.debug(f"FAIL: {mirror} exposed no PDF link for {self.probe_doi}")
                 return False

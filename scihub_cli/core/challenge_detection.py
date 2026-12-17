@@ -7,7 +7,50 @@ Pure functions with no external state dependencies.
 import hashlib
 import os
 import re
-from urllib.parse import parse_qs, urlparse, urlunparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse, urlunparse
+
+
+def is_challenge_url(url: str) -> bool:
+    """Identify challenge destinations without matching words inside filenames."""
+    try:
+        parsed = urlparse((url or "").strip())
+    except ValueError:
+        return False
+    challenge_segments = {"challenge", "verify", "verification", "captcha"}
+    segments = {segment.casefold() for segment in (parsed.path or "").split("/")}
+    return bool(segments & challenge_segments) or bool(
+        re.search(r"(?:^|&)challenge=", parsed.query, re.I)
+    )
+
+
+def is_self_reference_url(candidate: str, article_url: str) -> bool:
+    """Return whether a candidate resolves back to the fetched article page."""
+    try:
+        candidate_parts = urlparse(urljoin(article_url, candidate))
+        article_parts = urlparse(article_url)
+    except ValueError:
+        return False
+
+    candidate_path = unquote(candidate_parts.path or "/").rstrip("/") or "/"
+    article_path = unquote(article_parts.path or "/").rstrip("/") or "/"
+    if (
+        candidate_parts.scheme.casefold() != article_parts.scheme.casefold()
+        or candidate_parts.netloc.casefold() != article_parts.netloc.casefold()
+        or candidate_path != article_path
+    ):
+        return False
+
+    query = parse_qs(candidate_parts.query, keep_blank_values=True)
+    if query == parse_qs(article_parts.query, keep_blank_values=True):
+        return True
+
+    return not (
+        any(value.casefold() == "pdf" for value in query.get("format", []))
+        or any(value.casefold() == "render" for value in query.get("pdf", []))
+        or any(value.casefold() == "pdf" for value in query.get("type", []))
+        or any(value.casefold() in {"pdf", "true", "1"} for value in query.get("download", []))
+    )
+
 
 # Generic "Sci-Hub tokenomics for Open Science" brochure that some mirrors
 # serve in place of every article they do not have.  It is a fixed document,
@@ -198,13 +241,19 @@ def normalize_recovery_url(url: str) -> str | None:
     return urlunparse(parsed._replace(path=cleaned_path, fragment=""))
 
 
+# Hosts that serve Sci-Hub mirror pages or the PDFs those mirrors hand out.
+# sci.bban.top is the document host used by the sci-hub.ren / .ee / .mk mirrors,
+# so Sci-Hub-specific bypass and fast-fail handling has to cover it too.
+SCIHUB_FAMILY_HOST_MARKERS = ("sci-hub", "bban.top")
+
+
 def is_scihub_host(url: str) -> bool:
     try:
         parsed = urlparse((url or "").strip())
     except ValueError:
         return False
     host = parsed.netloc.lower()
-    return "sci-hub" in host
+    return any(marker in host for marker in SCIHUB_FAMILY_HOST_MARKERS)
 
 
 def derive_alternate_pdf_urls(url: str) -> list[str]:

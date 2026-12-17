@@ -3,9 +3,10 @@ Multi-source manager with intelligent routing and parallel querying.
 """
 
 import contextlib
+import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from urllib.parse import urlparse
 
@@ -21,9 +22,12 @@ HtmlSnapshotCallback = Callable[[dict[str, Any]], None]
 # Configuration for source routing and parallel queries.
 PARALLEL_QUERY_WORKERS = 4  # Max concurrent source queries
 PARALLEL_QUERY_ENABLED = True  # Can be disabled for debugging
+PMC_DATA = "PMC Open Data"
+EUROPE_PMC_SOURCES = {"Europe PMC OA", "Europe PMC"}
 OPEN_ACCESS_SOURCE_CHAIN = (
     "OpenAlex",
     "Unpaywall",
+    PMC_DATA,
     "Europe PMC OA",
     "Europe PMC",
     "arXiv",
@@ -59,14 +63,17 @@ class SourceManager:
 
         # Lazy-loaded year detector (only created when needed)
         self._year_detector = None
+        self._year_detector_lock = threading.Lock()
 
     @property
     def year_detector(self):
         """Lazy-load YearDetector only when needed."""
         if self._year_detector is None:
-            from .year_detector import YearDetector
+            with self._year_detector_lock:
+                if self._year_detector is None:
+                    from .year_detector import YearDetector
 
-            self._year_detector = YearDetector()
+                    self._year_detector = YearDetector()
         return self._year_detector
 
     def get_source_chain(
@@ -75,26 +82,22 @@ class SourceManager:
         year: int | None = None,
         *,
         exclude_sources: set[str] | None = None,
+        _defer_year: bool = False,
     ) -> list[PaperSource]:
-        """
-        Get the optimal source chain for a given identifier based on publication year.
-
-        Strategy:
-        - URLs: Direct PDF -> PMC -> HTML Landing (URL-specific handlers)
-        - arXiv identifiers: arXiv first (direct match)
-        - Papers before 2021: fast OA sources, OpenAIRE, then Sci-Hub
-        - Papers 2021+: fast OA sources, then OpenAIRE
-        - Unknown year: fast OA sources, OpenAIRE, then Sci-Hub
-
-        Args:
-            doi: The DOI or identifier to route
-            year: Publication year (will be detected if not provided)
-
-        Returns:
-            Ordered list of sources to try
-        """
+        """Select URL, repository, and year-aware sources in fallback order."""
         parsed = urlparse(doi)
         is_url_input = parsed.scheme in {"http", "https"} and parsed.netloc
+        excluded = exclude_sources or set()
+
+        def route(names: list[str], *, filter_excluded: bool = True) -> list[PaperSource]:
+            chain = []
+            for name in names:
+                source = self.sources.get(name)
+                if source is None:
+                    logger.debug(f"[Router] Source '{name}' not available, skipping")
+                elif not filter_excluded or name not in excluded:
+                    chain.append(source)
+            return chain
 
         # A URL that already names a PDF is a complete download instruction.
         # Route it directly instead of asking arXiv for metadata first.  This
@@ -102,21 +105,34 @@ class SourceManager:
         # rate-limited, and unnecessary when the caller supplied the exact
         # document endpoint.  Keep this check before the broader arXiv URL
         # branch so /abs/ and /html/ URLs retain their metadata-aware routing.
-        if is_url_input and "Direct PDF" in self.sources:
-            path_lower = parsed.path.lower()
-            query_lower = (parsed.query or "").lower()
-            if path_lower.endswith(".pdf") or ".pdf" in query_lower:
-                logger.info("[Router] Detected direct PDF URL input, using Direct PDF only")
-                return self._filter_chain(self._build_chain(["Direct PDF"]), exclude_sources)
+        direct_pdf = is_url_input and (
+            parsed.path.lower().endswith(".pdf")
+            or ".pdf" in parsed.query.lower()
+            or DOIProcessor.is_arxiv_pdf_url(doi)
+        )
+        direct_failed = "Direct PDF" in (exclude_sources or ())
+        if direct_pdf and "Direct PDF" in self.sources and not direct_failed:
+            logger.info("[Router] Detected direct PDF URL input, using Direct PDF only")
+            return [self.sources["Direct PDF"]]
 
-        # arXiv URLs: use arXiv fast path with URL handlers as fallback.
-        if is_url_input and "arXiv" in self.sources and self.sources["arXiv"].can_handle(doi):
-            logger.info(
-                "[Router] Detected arXiv URL, using arXiv -> Direct PDF -> PMC -> HTML Landing"
-            )
-            return self._filter_chain(
-                self._build_chain(["arXiv", "Direct PDF", "PMC", "HTML Landing"]),
-                exclude_sources,
+        arxiv = self.sources.get("arXiv")
+        if arxiv is not None and arxiv.can_handle(doi):
+            if is_url_input:
+                logger.info(
+                    "[Router] Detected arXiv URL, using arXiv -> Direct PDF -> PMC -> HTML Landing"
+                )
+                return route(["arXiv", "Direct PDF", "PMC", "HTML Landing"])
+            logger.info("[Router] Detected arXiv identifier, trying arXiv first")
+            return route(
+                [
+                    "arXiv",
+                    "OpenAlex",
+                    "Unpaywall",
+                    "Europe PMC OA",
+                    "Europe PMC",
+                    "CORE",
+                    "Sci-Hub",
+                ]
             )
 
         # Sci-Hub-only runs (e.g. --only-scihub): the router registers a single
@@ -127,76 +143,30 @@ class SourceManager:
             logger.info("[Router] Sci-Hub-only routing: single source chain")
             return [self.sources["Sci-Hub"]]
 
-        # Non-URL arXiv identifiers: OA chain is still appropriate.
-        if "arXiv" in self.sources and self.sources["arXiv"].can_handle(doi):
-            logger.info("[Router] Detected arXiv identifier, using arXiv -> OA sources -> Sci-Hub")
-            return self._filter_chain(
-                self._build_chain(
-                    [
-                        "arXiv",
-                        "OpenAlex",
-                        "Unpaywall",
-                        "Europe PMC OA",
-                        "Europe PMC",
-                        "CORE",
-                        "Sci-Hub",
-                    ]
-                ),
-                exclude_sources,
-            )
-
-        # A bare PMCID has no DOI or URL scheme for the generic OA chain to
-        # recognize.  Route it through the article-aware PMC source first;
-        # Europe PMC remains the provider fallback when the PMC page or PDF
-        # endpoint is temporarily unavailable.  This branch intentionally
-        # uses DOIProcessor's trusted extraction rather than a loose regex so
-        # an arbitrary URL/query containing ``PMC...`` cannot enter this path.
+        # Prefer the public dataset for bare IDs. Preserve explicit article
+        # URLs, but don't let PMC hand back a failed direct PDF unchanged.
         if DOIProcessor.extract_pmc_id(doi):
-            logger.info("[Router] Detected PMCID, using PMC -> Europe PMC fallback chain")
-            return self._filter_chain(
-                self._build_chain(
-                    ["PMC", "Europe PMC", "Europe PMC OA", OPENAIRE_FALLBACK, "Sci-Hub"]
-                ),
-                exclude_sources,
-            )
+            logger.info("[Router] Detected PMCID, using PMC and open-access repositories")
+            primary = ["PMC", PMC_DATA] if is_url_input else [PMC_DATA, "PMC"]
+            if direct_pdf and direct_failed:
+                primary = [PMC_DATA]
+            return route([*primary, "Europe PMC", "Europe PMC OA", OPENAIRE_FALLBACK, "Sci-Hub"])
 
         # If the input is a URL, prefer URL-specific handlers first.
         if is_url_input:
-            path_lower = parsed.path.lower()
-            query_lower = (parsed.query or "").lower()
-            if path_lower.endswith(".pdf") or ".pdf" in query_lower:
-                logger.info("[Router] Detected direct PDF URL input, using Direct PDF only")
-                return self._filter_chain(self._build_chain(["Direct PDF"]), exclude_sources)
+            if direct_pdf:
+                return []
             logger.info("[Router] Detected URL input, using Direct PDF -> PMC -> HTML Landing")
-            return self._filter_chain(
-                self._build_chain(["Direct PDF", "PMC", "HTML Landing"]), exclude_sources
-            )
+            return route(["Direct PDF", "PMC", "HTML Landing"])
 
         # Detect year if not provided and routing is enabled (Crossref only supports DOIs)
-        if year is None and self.enable_year_routing and doi.startswith("10."):
+        if year is None and not _defer_year and self.enable_year_routing and doi.startswith("10."):
             year = self._get_year_smart(doi)
 
-        # Build source chain based on year
-        if year is None:
-            # Unknown year: retain the legacy-coverage fallback after OA discovery.
-            logger.info(
-                f"[Router] Year unknown for {doi}, using fast OA -> {OPENAIRE_FALLBACK} -> Sci-Hub"
-            )
-            chain = self._build_chain([*OPEN_ACCESS_SOURCE_CHAIN, OPENAIRE_FALLBACK, "Sci-Hub"])
-
-        elif year < self.year_threshold:
-            # Old papers: retain the legacy-coverage fallback after OA discovery.
-            logger.info(
-                f"[Router] Year {year} < {self.year_threshold}, using fast OA -> {OPENAIRE_FALLBACK} -> Sci-Hub"
-            )
-            chain = self._build_chain([*OPEN_ACCESS_SOURCE_CHAIN, OPENAIRE_FALLBACK, "Sci-Hub"])
-
-        else:
-            # New papers: do not include the legacy-coverage fallback.
-            logger.info(
-                f"[Router] Year {year} >= {self.year_threshold}, using fast OA -> {OPENAIRE_FALLBACK}"
-            )
-            chain = self._build_chain([*OPEN_ACCESS_SOURCE_CHAIN, OPENAIRE_FALLBACK])
+        names = [*OPEN_ACCESS_SOURCE_CHAIN, OPENAIRE_FALLBACK]
+        if not _defer_year and (year is None or year < self.year_threshold):
+            names.append("Sci-Hub")
+        chain = route(names, filter_excluded=False)
 
         if (
             "OSTI" in self.sources
@@ -206,63 +176,21 @@ class SourceManager:
             logger.info("[Router] Detected OSTI DOI, prioritizing OSTI source")
             chain = [self.sources["OSTI"], *chain]
 
-        return self._filter_chain(chain, exclude_sources)
-
-    def _build_chain(self, source_names: list[str]) -> list[PaperSource]:
-        """
-        Build a source chain from source names.
-
-        Args:
-            source_names: Ordered list of source names
-
-        Returns:
-            List of source instances
-        """
-        chain = []
-        for name in source_names:
-            if name in self.sources:
-                chain.append(self.sources[name])
-            else:
-                logger.warning(f"[Router] Source '{name}' not available, skipping")
+        chain = [source for source in chain if source.name not in excluded]
+        logger.info(
+            "[Router] Year %s for %s, using %s", year or "unknown", doi, [s.name for s in chain]
+        )
         return chain
 
-    @staticmethod
-    def _filter_chain(
-        chain: list[PaperSource], exclude_sources: set[str] | None
-    ) -> list[PaperSource]:
-        if not exclude_sources:
-            return chain
-        return [source for source in chain if source.name not in exclude_sources]
-
     def get_pdf_url(self, doi: str, year: int | None = None) -> str | None:
-        """
-        Get PDF URL trying sources in optimal order.
-
-        Args:
-            doi: The DOI to look up
-            year: Publication year (optional, will be detected)
-
-        Returns:
-            PDF URL if found, None otherwise
-        """
+        """Return the first PDF URL found for an identifier."""
         pdf_url, _metadata, _source = self.get_pdf_url_with_metadata(doi, year)
         return pdf_url
 
     def get_pdf_url_with_metadata(
         self, doi: str, year: int | None = None
     ) -> tuple[str | None, dict | None, str | None]:
-        """
-        Get PDF URL and metadata in one pass (avoids duplicate API calls).
-
-        Uses parallel querying when enabled for faster results.
-
-        Args:
-            doi: The DOI to look up
-            year: Publication year (optional, will be detected)
-
-        Returns:
-            Tuple of (pdf_url, metadata, source) - all can be None
-        """
+        """Return the first PDF URL, its metadata, and source."""
         pdf_url, metadata, source, _attempts = self.get_pdf_url_with_metadata_and_trace(doi, year)
         return pdf_url, metadata, source
 
@@ -275,39 +203,91 @@ class SourceManager:
         exclude_sources: set[str] | None = None,
         force_sequential: bool = False,
     ) -> tuple[str | None, dict | None, str | None, list[SourceAttempt]]:
-        """
-        Get PDF URL/metadata and source-attempt trace in one pass.
+        """Return the selected PDF, metadata, source, and ordered attempt trace."""
+        # For DOI lookups the year affects only whether the terminal Sci-Hub
+        # fallback is present.  Resolve the open-access chain first so a
+        # successful repository lookup does not pay for an unrelated
+        # Crossref request.  Keep get_source_chain's public routing behavior
+        # unchanged for callers that explicitly ask for a chain.
+        defer_year = year is None and self.enable_year_routing and doi.startswith("10.")
+        chain = self.get_source_chain(
+            doi,
+            year,
+            exclude_sources=exclude_sources,
+            _defer_year=defer_year,
+        )
 
-        Args:
-            doi: The DOI to look up
-            year: Publication year (optional, will be detected)
-            html_snapshot_callback: Optional callback for HTML page snapshots
-
-        Returns:
-            Tuple of (pdf_url, metadata, source, source_attempts)
-        """
-        chain = self.get_source_chain(doi, year, exclude_sources=exclude_sources)
-
-        if force_sequential or not PARALLEL_QUERY_ENABLED or len(chain) <= 1:
-            return self._query_sources_sequential(
+        # A recognized repository identifier already specifies its provider.
+        # Try that provider before issuing unrelated metadata requests.
+        use_sequential = (
+            force_sequential
+            or not PARALLEL_QUERY_ENABLED
+            or len(chain) <= 1
+            or chain[0].name in {"arXiv", "PMC"}
+            or (chain[0].name == PMC_DATA and DOIProcessor.extract_pmc_id(doi))
+        )
+        # PMCID routes keep the two primary repositories in order. Only
+        # after both miss do we need the two independent Europe PMC queries.
+        pmc_fast_fallback = (
+            not force_sequential
+            and PARALLEL_QUERY_ENABLED
+            and self._max_workers > 1
+            and len(chain) >= 4
+            and {chain[0].name, chain[1].name} == {PMC_DATA, "PMC"}
+            and {chain[2].name, chain[3].name} == EUROPE_PMC_SOURCES
+        )
+        if pmc_fast_fallback:
+            result = self._query_sources_sequential(
+                doi,
+                chain[:2],
+                phase="sequential",
+                html_snapshot_callback=html_snapshot_callback,
+            )
+            if result[0]:
+                return result
+            pdf_url, metadata, source, attempts = self._query_sources_fast_then_slow(
+                doi,
+                chain[2:],
+                html_snapshot_callback=html_snapshot_callback,
+            )
+            for attempt in attempts:
+                attempt["priority"] = self._priority_of(chain, attempt["source"])
+            return pdf_url, metadata, source, [*result[3], *attempts]
+        if use_sequential:
+            result = self._query_sources_sequential(
                 doi,
                 chain,
                 phase="sequential",
                 html_snapshot_callback=html_snapshot_callback,
             )
-
-        if PARALLEL_QUERY_ENABLED and len(chain) > 1:
-            return self._query_sources_fast_then_slow(
+        else:
+            result = self._query_sources_fast_then_slow(
                 doi,
                 chain,
                 html_snapshot_callback=html_snapshot_callback,
             )
-        return self._query_sources_sequential(
+        # Repository-specific chains (including arXiv DOIs) may already
+        # include their own fallback, independent of the publication year.
+        fallback = self.sources.get("Sci-Hub")
+        if (
+            result[0]
+            or not defer_year
+            or fallback is None
+            or fallback.name in (exclude_sources or ())
+            or fallback in chain
+        ):
+            return result
+        detected_year = self._get_year_smart(doi)
+        if detected_year is not None and detected_year >= self.year_threshold:
+            return result
+
+        pdf_url, metadata, source, attempts = self._query_sources_sequential(
             doi,
-            chain,
-            phase="sequential",
+            [fallback],
+            phase="sequential" if use_sequential else "slow_sequential",
             html_snapshot_callback=html_snapshot_callback,
         )
+        return pdf_url, metadata, source, [*result[3], *attempts]
 
     def _query_sources_fast_then_slow(
         self,
@@ -316,27 +296,34 @@ class SourceManager:
         *,
         html_snapshot_callback: HtmlSnapshotCallback | None = None,
     ) -> tuple[str | None, dict | None, str | None, list[SourceAttempt]]:
-        """
-        Query fast sources in parallel first, then fall back to slow sources sequentially.
-
-        This avoids slow providers delaying successful results from faster sources.
-        """
+        """Query fast sources concurrently, then try slow fallbacks in order."""
         fast_chain = [source for source in chain if source.name not in SLOW_SOURCES]
         slow_chain = [source for source in chain if source.name in SLOW_SOURCES]
         attempts: list[SourceAttempt] = []
 
-        if fast_chain:
-            if len(fast_chain) > 1:
+        # Both Europe PMC queries use the same API host. Keep them as a
+        # second group when PMC Open Data is available so a slow response
+        # there cannot hold up an already resolved open copy.
+        groups = [fast_chain]
+        if any(source.name == PMC_DATA for source in fast_chain):
+            groups = [
+                [source for source in fast_chain if source.name not in EUROPE_PMC_SOURCES],
+                [source for source in fast_chain if source.name in EUROPE_PMC_SOURCES],
+            ]
+        for group in groups:
+            if not group:
+                continue
+            if len(group) > 1:
                 pdf_url, metadata, source, fast_attempts = self._query_sources_parallel(
                     doi,
-                    fast_chain,
+                    group,
                     phase="fast_parallel",
                     html_snapshot_callback=html_snapshot_callback,
                 )
             else:
                 pdf_url, metadata, source, fast_attempts = self._query_sources_sequential(
                     doi,
-                    fast_chain,
+                    group,
                     phase="fast_sequential",
                     html_snapshot_callback=html_snapshot_callback,
                 )
@@ -371,60 +358,13 @@ class SourceManager:
         attempts: list[SourceAttempt] = []
 
         for priority, source in enumerate(chain, start=1):
-            started_at = time.time()
-            attempt: SourceAttempt = {
-                "source": source.name,
-                "phase": phase,
-                "priority": priority,
-                "started_at": started_at,
-                "status": "unknown",
-            }
-            metadata = None
-            pdf_url = None
-
-            try:
-                can_handle = source.can_handle(doi)
-                attempt["can_handle"] = can_handle
-                if not can_handle:
-                    logger.debug(f"[Router] Skipping {source.name} (cannot handle identifier)")
-                    attempt["status"] = "skipped"
-                    attempt["reason"] = "cannot_handle"
-                else:
-                    logger.info(f"[Router] Trying {source.name} for {doi}...")
-                    with self._source_trace_context(
-                        source=source,
-                        doi=doi,
-                        phase=phase,
-                        html_snapshot_callback=html_snapshot_callback,
-                    ):
-                        pdf_url = source.get_pdf_url(doi)
-                    if pdf_url:
-                        logger.info(f"[Router] SUCCESS: Found PDF via {source.name}")
-
-                        if hasattr(source, "get_metadata"):
-                            try:
-                                metadata = source.get_metadata(doi)
-                            except Exception as e:
-                                logger.debug(
-                                    f"[Router] Failed to get metadata from {source.name}: {e}"
-                                )
-
-                        if isinstance(metadata, dict):
-                            metadata.setdefault("source", source.name)
-                        attempt["status"] = "success"
-                        attempt["pdf_url"] = pdf_url
-                        attempt["metadata_found"] = bool(metadata)
-                    else:
-                        logger.info(
-                            f"[Router] {source.name} did not find PDF, trying next source..."
-                        )
-                        attempt["status"] = "no_result"
-            except Exception as e:
-                logger.warning(f"[Router] {source.name} error: {e}, trying next source...")
-                attempt["status"] = "error"
-                attempt["error"] = str(e)
-
-            attempt["duration_ms"] = round((time.time() - started_at) * 1000.0, 3)
+            pdf_url, metadata, attempt = self._query_single_source(
+                doi,
+                source,
+                priority,
+                phase=phase,
+                html_snapshot_callback=html_snapshot_callback,
+            )
             attempts.append(attempt)
             if pdf_url:
                 return pdf_url, metadata, source.name, attempts
@@ -466,107 +406,130 @@ class SourceManager:
 
         workers = min(self._max_workers, len(chain))
 
-        # Track results by source name for priority handling
-        results: dict[str, tuple[str | None, dict | None]] = {}
-        attempts_by_source: dict[str, SourceAttempt] = {}
-
-        def query_single_source(
-            source: PaperSource, priority: int
-        ) -> tuple[str, str | None, dict | None, SourceAttempt]:
-            """Query a single source, return (source_name, pdf_url, metadata, attempt)."""
-            started_at = time.time()
-            attempt: SourceAttempt = {
-                "source": source.name,
-                "phase": phase,
-                "priority": priority,
-                "started_at": started_at,
-                "status": "unknown",
-            }
-            try:
-                can_handle = source.can_handle(doi)
-                attempt["can_handle"] = can_handle
-                if not can_handle:
-                    logger.debug(f"[Router] Skipping {source.name} (cannot handle identifier)")
-                    attempt["status"] = "skipped"
-                    attempt["reason"] = "cannot_handle"
-                    return source.name, None, None, attempt
-
-                logger.debug(f"[Router] Starting parallel query to {source.name}...")
-                with self._source_trace_context(
-                    source=source,
-                    doi=doi,
+        attempts: list[SourceAttempt] = []
+        selected: tuple[str, dict | None, str] | None = None
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [
+                executor.submit(
+                    self._query_single_source,
+                    doi,
+                    source,
+                    priority,
                     phase=phase,
                     html_snapshot_callback=html_snapshot_callback,
-                ):
-                    pdf_url = source.get_pdf_url(doi)
-
-                metadata = None
-                if pdf_url and hasattr(source, "get_metadata"):
-                    with contextlib.suppress(Exception):
-                        metadata = source.get_metadata(doi)
-
-                if isinstance(metadata, dict):
-                    metadata.setdefault("source", source.name)
-                if pdf_url:
-                    attempt["status"] = "success"
-                    attempt["pdf_url"] = pdf_url
-                    attempt["metadata_found"] = bool(metadata)
-                else:
-                    attempt["status"] = "no_result"
-                return source.name, pdf_url, metadata, attempt
-            except Exception as e:
-                logger.debug(f"[Router] {source.name} parallel query error: {e}")
-                attempt["status"] = "error"
-                attempt["error"] = str(e)
-                return source.name, None, None, attempt
-            finally:
-                attempt["duration_ms"] = round((time.time() - started_at) * 1000.0, 3)
-
-        executor = ThreadPoolExecutor(max_workers=workers)
-        future_to_source = {
-            executor.submit(query_single_source, source, priority): source
-            for priority, source in enumerate(chain, start=1)
-        }
-
-        try:
-            # Process results as they complete
-            for future in as_completed(future_to_source):
-                source = future_to_source[future]
+                    parallel=True,
+                )
+                for priority, source in enumerate(chain, start=1)
+            ]
+            # All calls run concurrently. Consume in chain order so the first
+            # usable URL remains the same highest-priority provider as before.
+            for priority, (source, future) in enumerate(zip(chain, futures, strict=True), start=1):
                 try:
-                    source_name, pdf_url, metadata, attempt = future.result()
-                    attempts_by_source[source_name] = attempt
+                    pdf_url, metadata, attempt = future.result()
                     if pdf_url:
-                        results[source_name] = (pdf_url, metadata)
-                        logger.info(f"[Router] {source_name} found PDF (parallel)")
+                        logger.info(f"[Router] {source.name} found PDF (parallel)")
+                        if selected is None:
+                            selected = (pdf_url, metadata, source.name)
                     else:
-                        logger.debug(f"[Router] {source_name} did not find PDF (parallel)")
-
+                        logger.debug(f"[Router] {source.name} did not find PDF (parallel)")
                 except Exception as e:
                     logger.debug(f"[Router] Future exception for {source.name}: {e}")
-                    attempts_by_source[source.name] = {
+                    attempt = {
                         "source": source.name,
                         "phase": phase,
-                        "priority": self._priority_of(chain, source.name),
+                        "priority": priority,
                         "status": "error",
                         "error": f"future_exception: {e}",
                     }
-        finally:
-            # ``as_completed`` drains every submitted future.  Wait for the
-            # executor to close cleanly so no source result is lost after the
-            # primary URL has already been selected.
-            executor.shutdown(wait=True, cancel_futures=False)
+                attempts.append(attempt)
 
-        # All futures done, return best result by priority
-        attempts = self._sort_attempts(chain, attempts_by_source)
-        for source in chain:
-            if source.name in results:
-                pdf_url, metadata = results[source.name]
-                if pdf_url:
-                    logger.info(f"[Router] SUCCESS: Using {source.name} (parallel, best available)")
-                    return pdf_url, metadata, source.name, attempts
+        if selected is not None:
+            pdf_url, metadata, source_name = selected
+            logger.info(f"[Router] SUCCESS: Using {source_name} (parallel, best available)")
+            return pdf_url, metadata, source_name, attempts
 
         logger.warning(f"[Router] All sources failed for {doi} (parallel)")
         return None, None, None, attempts
+
+    def _query_single_source(
+        self,
+        doi: str,
+        source: PaperSource,
+        priority: int,
+        *,
+        phase: str,
+        html_snapshot_callback: HtmlSnapshotCallback | None,
+        parallel: bool = False,
+    ) -> tuple[str | None, dict | None, SourceAttempt]:
+        """Run one provider query and build its shared trace record."""
+        started_at = time.time()
+        attempt: SourceAttempt = {
+            "source": source.name,
+            "phase": phase,
+            "priority": priority,
+            "started_at": started_at,
+            "status": "unknown",
+        }
+        metadata = None
+        pdf_url = None
+        try:
+            can_handle = source.can_handle(doi)
+            attempt["can_handle"] = can_handle
+            if not can_handle:
+                logger.debug(f"[Router] Skipping {source.name} (cannot handle identifier)")
+                attempt["status"] = "skipped"
+                attempt["reason"] = "cannot_handle"
+                return None, None, attempt
+
+            if parallel:
+                logger.debug(f"[Router] Starting parallel query to {source.name}...")
+            else:
+                logger.info(f"[Router] Trying {source.name} for {doi}...")
+            with self._source_trace_context(
+                source=source,
+                doi=doi,
+                phase=phase,
+                html_snapshot_callback=html_snapshot_callback,
+            ):
+                pdf_url = source.get_pdf_url(doi)
+
+            if not pdf_url:
+                if not parallel:
+                    logger.info(f"[Router] {source.name} did not find PDF, trying next source...")
+                attempt["status"] = "no_result"
+                return None, None, attempt
+
+            if hasattr(source, "get_metadata"):
+                try:
+                    metadata = source.get_metadata(doi)
+                except Exception as e:
+                    if not parallel:
+                        logger.debug(f"[Router] Failed to get metadata from {source.name}: {e}")
+            if isinstance(metadata, dict):
+                metadata.setdefault("source", source.name)
+
+            if not parallel:
+                logger.info(f"[Router] SUCCESS: Found PDF via {source.name}")
+            attempt["status"] = "success"
+            attempt["pdf_url"] = pdf_url
+            attempt["metadata_found"] = bool(metadata)
+            alternate_urls = (
+                metadata.get("alternate_pdf_urls") if isinstance(metadata, dict) else None
+            )
+            if isinstance(alternate_urls, list) and alternate_urls:
+                attempt["alternate_pdf_urls"] = alternate_urls[:2]
+        except Exception as e:
+            if parallel:
+                logger.debug(f"[Router] {source.name} parallel query error: {e}")
+                pdf_url = None
+                metadata = None
+            else:
+                logger.warning(f"[Router] {source.name} error: {e}, trying next source...")
+            attempt["status"] = "error"
+            attempt["error"] = str(e)
+        finally:
+            attempt["duration_ms"] = round((time.time() - started_at) * 1000.0, 3)
+        return pdf_url, metadata, attempt
 
     @contextlib.contextmanager
     def _source_trace_context(
@@ -577,16 +540,10 @@ class SourceManager:
         phase: str,
         html_snapshot_callback: HtmlSnapshotCallback | None,
     ):
-        """
-        Bind per-source trace context into the underlying downloader when available.
-
-        This allows FileDownloader.get_page_content() to emit HTML snapshots with
-        source/identifier metadata without changing source interfaces.
-        """
+        """Attach source identity to downloader snapshots when supported."""
         if html_snapshot_callback is None:
             yield
             return
-
         downloader = getattr(source, "downloader", None)
         push = getattr(downloader, "push_trace_context", None)
         clear = getattr(downloader, "clear_trace_context", None)
@@ -614,36 +571,6 @@ class SourceManager:
                 return priority
         return len(chain) + 1
 
-    def _mark_cancelled_sources(
-        self,
-        *,
-        chain: list[PaperSource],
-        attempts_by_source: dict[str, SourceAttempt],
-        reason: str,
-    ) -> None:
-        for priority, source in enumerate(chain, start=1):
-            if source.name in attempts_by_source:
-                continue
-            attempts_by_source[source.name] = {
-                "source": source.name,
-                "phase": attempts_by_source[next(iter(attempts_by_source))].get("phase")
-                if attempts_by_source
-                else "parallel",
-                "priority": priority,
-                "status": "cancelled",
-                "reason": reason,
-            }
-
-    @staticmethod
-    def _sort_attempts(
-        chain: list[PaperSource], attempts_by_source: dict[str, SourceAttempt]
-    ) -> list[SourceAttempt]:
-        order = {source.name: idx for idx, source in enumerate(chain)}
-        return sorted(
-            attempts_by_source.values(),
-            key=lambda attempt: order.get(str(attempt.get("source")), 999),
-        )
-
     def _get_year_smart(self, doi: str) -> int | None:
         """
         Get publication year using smart lookup strategy.
@@ -656,25 +583,14 @@ class SourceManager:
 
         This avoids redundant API calls when Unpaywall data is already available.
         """
-        # 1. Try Unpaywall cache first (if source exists and exposes cached metadata)
-        unpaywall = self.sources.get("Unpaywall")
-        get_cached_metadata = getattr(unpaywall, "get_cached_metadata", None)
-        if callable(get_cached_metadata):
-            cached = get_cached_metadata(doi)
-            if cached and cached.get("year"):
-                year = cached["year"]
-                logger.debug(f"[Router] Year {year} from Unpaywall cache for {doi}")
-                return year
-
-        # 2. Try OpenAlex cache (if source exists and exposes cached metadata)
-        openalex = self.sources.get("OpenAlex")
-        get_cached_metadata = getattr(openalex, "get_cached_metadata", None)
-        if callable(get_cached_metadata):
-            cached = get_cached_metadata(doi)
-            if cached and cached.get("year"):
-                year = cached["year"]
-                logger.debug(f"[Router] Year {year} from OpenAlex cache for {doi}")
-                return year
+        for name in ("Unpaywall", "OpenAlex"):
+            get_cached_metadata = getattr(self.sources.get(name), "get_cached_metadata", None)
+            if callable(get_cached_metadata):
+                cached = get_cached_metadata(doi)
+                if cached and cached.get("year"):
+                    year = cached["year"]
+                    logger.debug(f"[Router] Year {year} from {name} cache for {doi}")
+                    return year
 
         # 3. Try YearDetector cache (avoids creating detector if not needed)
         if self._year_detector is not None and doi in self._year_detector.cache:
