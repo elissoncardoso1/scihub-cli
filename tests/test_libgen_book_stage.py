@@ -258,3 +258,41 @@ def test_identifiers_are_routed_to_their_own_library():
     assert not is_book_identifier("10.1234/abcd")  # DOI: article chain
     assert not is_book_identifier("https://libgen.li/book/index.php?md5=aa")
     assert not is_book_identifier("10.1038/nature12373")
+
+
+def test_batch_file_sends_an_isbn_through_the_book_stage(monkeypatch, tmp_path):
+    """The MCP/CLI path: a book identifier in a batch never reaches Sci-Hub."""
+    pdf_bytes = b"%PDF-1.4\n1 0 obj <<>> endobj\ntrailer <<>>\n%%EOF\n"
+    record = LibGenRecord(
+        md5=hashlib.md5(pdf_bytes).hexdigest(),
+        title="Batch Book",
+        author="Nobody",
+        year="1999",
+        extension="pdf",
+        file_id="321",
+    )
+    ids = tmp_path / "ids.txt"
+    ids.write_text("978-0-06-112008-4\n", encoding="utf-8")
+
+    client = _client(tmp_path, {"libgen": _online("libgen"), "annas": _offline("annas")})
+    searches: list[str] = []
+
+    def _search(query, *args, **kwargs):
+        searches.append(query)
+        return [record], "", "https://libgen.li"
+
+    monkeypatch.setattr("scihub_cli.client.libgen_search_any", _search)
+    monkeypatch.setattr(
+        "scihub_cli.core.downloader.requests.Session.get",
+        lambda self, *a, **k: _pdf_response(pdf_bytes, "https://libgen.li/file.php?id=321"),
+    )
+
+    results = client.download_from_file(str(ids), parallel=1)
+
+    assert len(results) == 1
+    assert results[0].success is True, results[0].error
+    assert results[0].source == "LibGen"
+    # Hyphens are stripped for the lookup, and Sci-Hub was never consulted.
+    assert searches == ["9780061120084"]
+    assert results[0].file_path
+    assert Path(results[0].file_path).name == "Batch Book.pdf"
