@@ -37,6 +37,17 @@
 
 ## 最近更新
 
+### v0.7.3
+
+- 图书走自己的通道：ISBN-10/13 或文件 MD5 会路由到 LibGen，而不是文章链路
+  （`is_book_identifier`），两者互不替代——它们是不同的藏书库。LibGen 阶段读取真实的
+  `#tablelibgen` 结果表（fixture 取自存档），经 `file.php?id=` 下载，并用 LibGen 同行
+  发布的 MD5 校验文件（不一致报 `conteudo_divergente` 并删除文件）。
+- 只有在图书自身的来源全部离线时才放弃该条目：LibGen 与 Anna's Archive 都报「离线」
+  → `fontes_offline`（稍后重试）；检索有响应但无结果 → `registro_ausente`。
+- 面向 Agent 的新分类：`fontes_offline`，以及来自图书消息的 `registro_ausente`
+  与 `fonte_sem_pdf`。
+
 ### v0.7.2
 
 - 新增文献库闸门（`scihub_cli/core/library_gate.py`）：每次运行探测 Sci-Hub、LibGen 与

@@ -2,6 +2,7 @@
 Main Sci-Hub client providing high-level interface with multi-source support.
 """
 
+import hashlib
 import os
 import re
 import time
@@ -40,6 +41,7 @@ from .core.identifier_classifier import (
 from .core.library_gate import (
     UNPROBED_LIBRARIES,
     LibraryStatus,
+    is_book_identifier,
     offline_error,
     probe_annas,
     probe_libgen,
@@ -57,6 +59,8 @@ from .sources.direct_pdf_source import DirectPDFSource
 from .sources.europe_pmc_oa_source import EuropePMCOASource
 from .sources.europe_pmc_source import EuropePMCSource
 from .sources.html_landing_source import HTMLLandingSource
+from .sources.libgen_source import download_url as libgen_file_url
+from .sources.libgen_source import search_book_any as libgen_search_any
 from .sources.openaire_source import OpenAireSource
 from .sources.openalex_source import OpenAlexSource
 from .sources.osti_source import OSTISource
@@ -239,6 +243,108 @@ class SciHubClient:
         self._library_gate = statuses
         return statuses
 
+    @property
+    def book_gate(self) -> dict[str, LibraryStatus]:
+        """Availability of the book libraries, probed when a book shows up.
+
+        LibGen and Anna's Archive are the book chain and a different library
+        from Sci-Hub: only a mirror that answers may offer the download, and
+        with both offline the item is discarded as ``fontes_offline`` instead
+        of being called absent.
+        """
+        statuses = dict(self.library_gate)
+        if statuses["libgen"].online is None:
+            statuses["libgen"] = probe_libgen()
+        if statuses["annas"].online is None:
+            statuses["annas"] = probe_annas()
+        self._library_gate = statuses
+        return {name: statuses[name] for name in ("libgen", "annas")}
+
+    def _download_book(self, identifier: str) -> DownloadResult:
+        """Fetch a book through its own libraries, never through the article chain."""
+        started = time.time()
+        book_libraries = self.book_gate
+
+        def _failure(error: str, source: str | None = None) -> DownloadResult:
+            logger.warning(error)
+            return DownloadResult(
+                identifier=identifier,
+                normalized_identifier=identifier,
+                success=False,
+                error=error,
+                source=source,
+                download_time=time.time() - started,
+            )
+
+        if not any(status.online is True for status in book_libraries.values()):
+            return _failure(offline_error(book_libraries))
+
+        # ISBNs are hyphenated for humans; LibGen indexes the bare digits.
+        query = re.sub(r"[-\s]", "", identifier)
+        records, offline_reason, base_url = libgen_search_any(query)
+        if offline_reason:
+            statuses = dict(book_libraries)
+            statuses["libgen"] = LibraryStatus("libgen", False, offline_reason)
+            return _failure(offline_error(statuses))
+        if not records:
+            return _failure(f"Livro nao encontrado no libgen: {query}")
+
+        pdf_records = [record for record in records if record.is_pdf]
+        if not pdf_records:
+            extensions = ", ".join(sorted({r.extension for r in records if r.extension}))
+            return _failure(f"Livro sem pdf no libgen (extensoes: {extensions}): {query}")
+        record = pdf_records[0]
+        url = libgen_file_url(base_url, record)
+        if url is None:
+            return _failure(f"Livro localizado no libgen sem link direto de arquivo: {query}")
+
+        output_path = self.file_manager.reserve_output_path(self._book_filename(record))
+        keep_file = False
+        try:
+            success, error_msg = self.downloader.download_file(url, output_path)
+            if not success:
+                return _failure(f"Livro {record.title[:60]}: {error_msg}", source="LibGen")
+            # LibGen publishes the file MD5 in its own row, so integrity needs
+            # no external metadata source.
+            digest = self._file_md5(output_path)
+            if digest != record.md5:
+                return _failure(
+                    f"conteudo_divergente: md5 {digest} do arquivo nao bate com "
+                    f"{record.md5} do libgen",
+                    source="LibGen",
+                )
+            keep_file = True
+        finally:
+            self.file_manager.release_output_path(output_path, remove_file=not keep_file)
+
+        logger.info(f"Downloaded {record.title[:60]} from LibGen ({record.md5})")
+        return DownloadResult(
+            identifier=identifier,
+            normalized_identifier=identifier,
+            success=True,
+            source="LibGen",
+            file_path=output_path,
+            file_size=os.path.getsize(output_path),
+            title=record.title or None,
+            download_url=url,
+            metadata={"md5": record.md5, "author": record.author, "year": record.year},
+            download_time=time.time() - started,
+        )
+
+    @staticmethod
+    def _file_md5(path: str) -> str:
+        digest = hashlib.md5()
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    @staticmethod
+    def _book_filename(record) -> str:
+        stem = re.sub(r"[^\w\s.-]+", " ", record.title or "")
+        stem = re.sub(r"\s+", " ", stem).strip()[:120].strip(". ")
+        return f"{stem or record.md5}.pdf"
+
     def _apply_library_gate(self) -> dict[str, LibraryStatus]:
         """Drop Sci-Hub from this run's chain when every mirror is down.
 
@@ -264,6 +370,11 @@ class SciHubClient:
             cleaned_identifier = extract_identifier_from_line(identifier)
             if cleaned_identifier:
                 identifier = cleaned_identifier
+
+            # Books live in LibGen/Anna's Archive; the article chain (and its
+            # DOI normalization) must never be asked about them.
+            if is_book_identifier(identifier):
+                return self._download_book(identifier)
 
             doi = self.doi_processor.normalize_doi(identifier)
             logger.info(f"Downloading paper: {doi}")

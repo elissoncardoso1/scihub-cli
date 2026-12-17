@@ -37,6 +37,20 @@ A command-line tool for batch downloading academic papers with multi-source supp
 
 ## Recent Updates
 
+### v0.7.3
+
+- Books now travel their own lane: an ISBN-10/13 or file MD5 routes to LibGen instead of
+  the article chain (`is_book_identifier`), never the other way around — the two are
+  different collections. The LibGen stage reads the real `#tablelibgen` results table
+  (fixture captured from the archive), downloads through `file.php?id=`, and verifies the
+  file against the MD5 LibGen publishes in the same row (`conteudo_divergente` on a miss,
+  file removed).
+- A book is only given up on when its own libraries are offline: both LibGen and
+  Anna's Archive answering "down" yields `fontes_offline` (retry later), while an
+  answered search with no row yields `registro_ausente`.
+- New classes for agents: `fontes_offline`, plus `registro_ausente` and `fonte_sem_pdf`
+  from the book messages.
+
 ### v0.7.2
 
 - Added a library gate (`scihub_cli/core/library_gate.py`): Sci-Hub, LibGen and Anna's

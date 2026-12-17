@@ -58,6 +58,8 @@ def _split_dois(dois: str) -> list[str]:
 # manda o agente repetir mais tarde em vez de tratar como registro ausente.
 _CLASSES = (
     ("fontes offline", "fontes_offline"),
+    ("livro nao encontrado", "registro_ausente"),
+    ("livro sem pdf", "fonte_sem_pdf"),
     ("conteudo_divergente", "conteudo_divergente"),
     ("placeholder brochure", "registro_ausente"),
     ("all sources failed", "fonte_sem_pdf"),

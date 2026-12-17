@@ -10,6 +10,7 @@ online library stays a ``registro_ausente``.
 
 from __future__ import annotations
 
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -41,7 +42,7 @@ LIBGEN_PROBE_PATH = "/index.php?req=a&columns%5B%5D=t&objects%5B%5D=f&res=5"
 _PROBE_TIMEOUT = 8.0
 _PROBE_WORKERS = 5
 
-_NGINX_PLACEHOLDER = "welcome to nginx"
+NGINX_PLACEHOLDER = "welcome to nginx"
 _ANNAS_SHUTDOWN_NOTICE = "the end of anna's archive"
 
 
@@ -93,7 +94,7 @@ def probe_libgen(timeout: float = _PROBE_TIMEOUT) -> LibraryStatus:
         lowered = body.lower()
         if not body:
             return base, "sem resposta"
-        if _NGINX_PLACEHOLDER in lowered:
+        if NGINX_PLACEHOLDER in lowered:
             return base, "apenas o placeholder do nginx"
         if "md5=" in lowered or "<table" in lowered or "libgen" in lowered:
             return base, "respondendo"
@@ -190,3 +191,38 @@ def status_label(online: bool | None) -> str:
     if online is None:
         return "sem checagem"
     return "online" if online else "offline"
+
+
+_MD5_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+
+
+def _isbn_checksum_ok(value: str) -> bool:
+    """ISBN-10/13 check digit, the only thing that separates a book id from noise."""
+    if len(value) == 10:
+        total = 0
+        for position, char in enumerate(value):
+            digit = 10 if char in "Xx" else int(char)
+            if position == 9 and char in "Xx":
+                digit = 10
+            total += digit * (10 - position)
+        return total % 11 == 0
+    if len(value) == 13:
+        digits = [int(char) for char in value]
+        total = sum(digit * (1 if index % 2 == 0 else 3) for index, digit in enumerate(digits))
+        return total % 10 == 0
+    return False
+
+
+def is_book_identifier(value: str) -> bool:
+    """True for identifiers held by the book libraries (ISBN or file MD5).
+
+    Anything else — DOI, URL, arXiv, PMC — belongs to the article chain, and a
+    book library must never answer for it: they are different collections.
+    """
+    token = (value or "").strip()
+    if not token or "/" in token or token.startswith(("http://", "https://")):
+        return False
+    if _MD5_RE.match(token):
+        return True
+    digits = token.replace("-", "").replace(" ", "")
+    return bool(digits.isdigit() and len(digits) in (10, 13) and _isbn_checksum_ok(digits))
