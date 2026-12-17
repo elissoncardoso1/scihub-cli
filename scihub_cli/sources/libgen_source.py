@@ -8,6 +8,7 @@ offline, not empty.
 
 from __future__ import annotations
 
+import html
 import re
 from dataclasses import dataclass
 from urllib.parse import quote
@@ -35,7 +36,6 @@ _ROW_RE = re.compile(r"<tr[^>]*>(.*?)</tr>", re.S)
 _CELL_RE = re.compile(r"<td[^>]*>(.*?)</td>", re.S)
 _MD5_RE = re.compile(r"md5=([0-9a-fA-F]{32})")
 _FILE_ID_RE = re.compile(r"file\.php\?id=(\d+)")
-_TAG_RE = re.compile(r"<[^>]+>")
 
 _KNOWN_EXTENSIONS = frozenset(
     {
@@ -75,6 +75,18 @@ class LibGenRecord:
         return self.extension == "pdf"
 
 
+def _text(fragment: str) -> str:
+    """Plain text of a cell, entities resolved.
+
+    Tooltips are rendered with ``data-html="true"`` and embed a literal ``<br>``
+    inside the ``title`` attribute, so attributes have to go before tags —
+    otherwise their content leaks into the text.
+    """
+    without_attrs = re.sub(r'\s[a-zA-Z_:][-a-zA-Z0-9_:.]*="[^"]*"', " ", fragment)
+    text = re.sub(r"<[^>]+>", " ", without_attrs)
+    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+
+
 def parse_results(html_text: str) -> list[LibGenRecord]:
     """Read every row of ``#tablelibgen``; rows without an MD5 are not records."""
     table = _RESULTS_TABLE_RE.search(html_text)
@@ -86,15 +98,24 @@ def parse_results(html_text: str) -> list[LibGenRecord]:
         md5_match = _MD5_RE.search(row)
         if not md5_match:
             continue
-        cells = [_TAG_RE.sub(" ", cell).strip() for cell in _CELL_RE.findall(row)]
-        cells = [re.sub(r"\s+", " ", cell).strip() for cell in cells]
+        cells = [_text(cell) for cell in _CELL_RE.findall(row)]
         file_match = _FILE_ID_RE.search(row)
         extension = next((c.lower() for c in cells if c.lower() in _KNOWN_EXTENSIONS), "")
-        # The title cell is the one carrying the record link, not a number.
-        title = next(
-            (c for c in cells if c and c.lower() not in _KNOWN_EXTENSIONS and not c.isdigit()),
-            cells[0] if cells else "",
-        )
+        # The title is the text of the record link: start after the tag that
+        # carries href="edition.php?id=..., stop at its </a> — regexes over the
+        # start-tag misread tooltips that embed <br> inside the title attribute.
+        title = ""
+        href_at = row.find('href="edition.php?id=')
+        if href_at != -1:
+            tag_end = row.find(">", href_at)
+            link_end = row.find("</a>", tag_end)
+            if tag_end != -1 and link_end != -1:
+                title = _text(row[tag_end + 1 : link_end].split("<br", 1)[0])
+        if not title:
+            title = next(
+                (c for c in cells if c and c.lower() not in _KNOWN_EXTENSIONS and not c.isdigit()),
+                cells[0] if cells else "",
+            )
         records.append(
             LibGenRecord(
                 md5=md5_match.group(1).lower(),
@@ -160,7 +181,58 @@ def search_book_any(
 
 
 def download_url(base_url: str, record: LibGenRecord) -> str | None:
-    """Direct file endpoint for a record; ``None`` when the row exposes no id."""
+    """Record page for a row: ``file.php?id=`` is where the file links live."""
     if not record.file_id:
         return None
     return f"{base_url}/file.php?id={record.file_id}"
+
+
+def record_url(base_url: str, md5: str) -> str:
+    """Record page addressed by MD5 — index.php?req= does not resolve MD5s."""
+    return f"{base_url}/ads.php?md5={md5}"
+
+
+def fetch_record_page(url: str, timeout: float = _PROBE_TIMEOUT) -> str | None:
+    """Fetch one record page; ``None`` means this mirror did not answer."""
+    try:
+        response = requests.get(
+            url,
+            timeout=timeout,
+            headers=_HEADERS,
+            proxies={"http": None, "https": None},
+        )
+    except requests.RequestException as exc:
+        logger.debug("LibGen record page unreachable (%s): %s", url, exc)
+        return None
+    body = response.text or ""
+    if NGINX_PLACEHOLDER in body.lower() or response.status_code != 200:
+        return None
+    return body
+
+
+_IPFS_URL_RE = re.compile(r"https://[^/\"'\s]+/ipfs/[a-z0-9]{46,}")
+_GET_LINK_RE = re.compile(r'href="(get\.php\?md5=[0-9a-f]{32}&key=[A-Z0-9]+)"')
+
+
+def extract_file_urls(page_html: str, base_url: str = "") -> list[str]:
+    """Delivery routes offered by a record page, in the order worth trying.
+
+    LibGen's own ``get.php`` link (it carries a per-record key) comes first,
+    then the IPFS gateways.  ``localhost`` and ``.onion`` are dropped: neither
+    can be fetched over plain HTTP, so offering them would turn a working
+    lookup into a dead download attempt.
+    """
+    urls: list[str] = []
+
+    def _add(url: str) -> None:
+        if url not in urls:
+            urls.append(url)
+
+    for relative in _GET_LINK_RE.findall(page_html):
+        _add(f"{base_url.rstrip('/')}/{relative}" if base_url else relative)
+    for url in _IPFS_URL_RE.findall(page_html):
+        host = url.split("/")[2]
+        if host == "localhost" or host.endswith(".onion"):
+            continue
+        _add(url)
+    return urls

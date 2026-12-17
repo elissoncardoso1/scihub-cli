@@ -21,6 +21,8 @@ from scihub_cli.sources.libgen_source import (
 )
 
 FIXTURE = Path(__file__).parent / "fixtures" / "libgen_results.html"
+FILE_PAGE = Path(__file__).parent / "fixtures" / "libgen_file_page.html"
+RECORD_BY_MD5 = Path(__file__).parent / "fixtures" / "libgen_record_by_md5.html"
 _NGINX = "<html><head><title>Welcome to nginx!</title></head><body></body></html>"
 
 
@@ -69,6 +71,20 @@ def _pdf_response(pdf_bytes: bytes, url: str):
             return pdf_bytes
 
     return _Response()
+
+
+def _record_page(
+    cid: str = "bafykbzacebmwktswib3xumn7flalscvw2wu26xxrio5os6d5l5wcuplb4yubk", extra: str = ""
+) -> str:
+    """Minimal record page: the real ones are checked by extract_file_urls tests."""
+    return (
+        "<html><body>"
+        '<a href="https://gateway.ipfs.io/ipfs/'
+        + cid
+        + '?filename=Book.pdf">GET</a>'
+        + extra
+        + "</body></html>"
+    )
 
 
 def test_parse_results_reads_the_real_table():
@@ -171,28 +187,14 @@ def test_book_downloads_and_matches_the_published_md5(monkeypatch, tmp_path):
         "scihub_cli.client.libgen_search_any",
         lambda query, *a, **k: ([record], "", "https://libgen.li"),
     )
-
-    class _Response:
-        status_code = 200
-        text = ""
-
-        def __init__(self):
-            self.url = "https://libgen.li/file.php?id=123"
-            self.headers = {
-                "Content-Type": "application/pdf",
-                "Content-Length": str(len(pdf_bytes)),
-            }
-
-        def iter_content(self, chunk_size=8192):  # noqa: ARG002
-            yield pdf_bytes
-
-        @property
-        def content(self):
-            return pdf_bytes
+    monkeypatch.setattr(
+        "scihub_cli.client.fetch_record_page",
+        lambda url, *a, **k: _record_page(),
+    )
 
     monkeypatch.setattr(
         "scihub_cli.core.downloader.requests.Session.get",
-        lambda self, *a, **k: _Response(),
+        lambda self, *a, **k: _pdf_response(pdf_bytes, "https://gateway.ipfs.io/ipfs/xyz"),
     )
 
     result = client.download_paper("9780061120084")
@@ -218,28 +220,13 @@ def test_md5_mismatch_is_rejected_and_the_file_removed(monkeypatch, tmp_path):
         "scihub_cli.client.libgen_search_any",
         lambda query, *a, **k: ([record], "", "https://libgen.li"),
     )
-
-    class _Response:
-        status_code = 200
-        text = ""
-
-        def __init__(self):
-            self.url = "https://libgen.li/file.php?id=123"
-            self.headers = {
-                "Content-Type": "application/pdf",
-                "Content-Length": str(len(pdf_bytes)),
-            }
-
-        def iter_content(self, chunk_size=8192):  # noqa: ARG002
-            yield pdf_bytes
-
-        @property
-        def content(self):
-            return pdf_bytes
-
+    monkeypatch.setattr(
+        "scihub_cli.client.fetch_record_page",
+        lambda url, *a, **k: _record_page(),
+    )
     monkeypatch.setattr(
         "scihub_cli.core.downloader.requests.Session.get",
-        lambda self, *a, **k: _Response(),
+        lambda self, *a, **k: _pdf_response(pdf_bytes, "https://gateway.ipfs.io/ipfs/xyz"),
     )
 
     result = client.download_paper("9780061120084")
@@ -283,8 +270,12 @@ def test_batch_file_sends_an_isbn_through_the_book_stage(monkeypatch, tmp_path):
 
     monkeypatch.setattr("scihub_cli.client.libgen_search_any", _search)
     monkeypatch.setattr(
+        "scihub_cli.client.fetch_record_page",
+        lambda url, *a, **k: _record_page(),
+    )
+    monkeypatch.setattr(
         "scihub_cli.core.downloader.requests.Session.get",
-        lambda self, *a, **k: _pdf_response(pdf_bytes, "https://libgen.li/file.php?id=321"),
+        lambda self, *a, **k: _pdf_response(pdf_bytes, "https://gateway.ipfs.io/ipfs/xyz"),
     )
 
     results = client.download_from_file(str(ids), parallel=1)
@@ -296,3 +287,83 @@ def test_batch_file_sends_an_isbn_through_the_book_stage(monkeypatch, tmp_path):
     assert searches == ["9780061120084"]
     assert results[0].file_path
     assert Path(results[0].file_path).name == "Batch Book.pdf"
+
+
+def test_extract_file_urls_reads_the_real_record_page():
+    """The real page offers three gateways plus a localhost link we must skip."""
+    from scihub_cli.sources.libgen_source import extract_file_urls
+
+    urls = extract_file_urls(FILE_PAGE.read_text(encoding="utf-8"))
+
+    assert urls
+    assert all("/ipfs/" in url for url in urls)
+    assert not any("localhost" in url for url in urls)
+    assert not any(url.endswith(".onion") for url in urls)
+    assert len(set(urls)) == len(urls)  # deduplicated
+
+
+def test_md5_identifier_goes_through_the_record_page(monkeypatch, tmp_path):
+    """index.php?req=<md5> returns the search form; ads.php?md5= returns the record."""
+    pdf_bytes = b"%PDF-1.4\n1 0 obj <<>> endobj\ntrailer <<>>\n%%EOF\n"
+    md5 = hashlib.md5(pdf_bytes).hexdigest()
+    client = _client(tmp_path, {"libgen": _online("libgen"), "annas": _offline("annas")})
+    seen: list[str] = []
+
+    def _page(url, *a, **k):
+        seen.append(url)
+        return (
+            "<html>"
+            + md5
+            + '.pdf <a href="https://gateway.ipfs.io/ipfs/'
+            + "bafykbzacebmwktswib3xumn7flalscvw2wu26xxrio5os6d5l5wcuplb4yubk"
+            + '?filename=Some Book.pdf">GET</a></html>'
+        )
+
+    monkeypatch.setattr("scihub_cli.client.fetch_record_page", _page)
+    monkeypatch.setattr(
+        "scihub_cli.core.downloader.requests.Session.get",
+        lambda self, *a, **k: _pdf_response(pdf_bytes, "https://gateway.ipfs.io/ipfs/xyz"),
+    )
+
+    result = client.download_paper(md5)
+
+    assert result.success is True, result.error
+    assert seen and seen[0].endswith(f"/ads.php?md5={md5}")
+    assert result.metadata["md5"] == md5
+    assert result.title and "Some Book" in result.title
+
+
+def test_record_without_an_http_route_is_not_called_absent(monkeypatch, tmp_path):
+    from scihub_cli.mcp_server import _classe
+
+    md5 = "a" * 32
+    client = _client(tmp_path, {"libgen": _online("libgen"), "annas": _offline("annas")})
+    monkeypatch.setattr(
+        "scihub_cli.client.fetch_record_page",
+        lambda url, *a, **k: f"<html>{md5} .pdf</html>",  # record answers, no gateway
+    )
+
+    result = client.download_paper(md5)
+
+    assert result.success is False
+    assert "sem rota de download" in (result.error or "")
+    assert _classe(result.error or "") == "fonte_sem_pdf"
+
+
+def test_get_php_link_comes_before_the_gateways():
+    """Link captured from a live libgen.li/ads.php page: it carries a key."""
+    from scihub_cli.sources.libgen_source import extract_file_urls
+
+    page = (
+        '<html><a href="get.php?md5='
+        + "b" * 32
+        + '&key=CRIF8C9F0FN8GCGT">GET</a>'
+        + '<a href="https://gateway.ipfs.io/ipfs/'
+        + "c" * 46
+        + '">ipfs</a></html>'
+    )
+
+    urls = extract_file_urls(page, "https://libgen.li")
+
+    assert urls[0] == "https://libgen.li/get.php?md5=" + "b" * 32 + "&key=CRIF8C9F0FN8GCGT"
+    assert len(urls) == 2

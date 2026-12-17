@@ -59,6 +59,7 @@ def _split_dois(dois: str) -> list[str]:
 _CLASSES = (
     ("fontes offline", "fontes_offline"),
     ("livro nao encontrado", "registro_ausente"),
+    ("sem rota de download", "fonte_sem_pdf"),
     ("livro sem pdf", "fonte_sem_pdf"),
     ("conteudo_divergente", "conteudo_divergente"),
     ("placeholder brochure", "registro_ausente"),

@@ -14,7 +14,7 @@ from functools import lru_cache
 from html import unescape
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from .config.domains import (
     ACADEMIC_HOST_HINTS,
@@ -39,6 +39,7 @@ from .core.identifier_classifier import (
     should_retry_sources_after_download_failure,
 )
 from .core.library_gate import (
+    LIBGEN_BASE_URLS,
     UNPROBED_LIBRARIES,
     LibraryStatus,
     is_book_identifier,
@@ -60,6 +61,7 @@ from .sources.europe_pmc_oa_source import EuropePMCOASource
 from .sources.europe_pmc_source import EuropePMCSource
 from .sources.html_landing_source import HTMLLandingSource
 from .sources.libgen_source import download_url as libgen_file_url
+from .sources.libgen_source import extract_file_urls, fetch_record_page, record_url
 from .sources.libgen_source import search_book_any as libgen_search_any
 from .sources.openaire_source import OpenAireSource
 from .sources.openalex_source import OpenAlexSource
@@ -281,55 +283,97 @@ class SciHubClient:
 
         # ISBNs are hyphenated for humans; LibGen indexes the bare digits.
         query = re.sub(r"[-\s]", "", identifier)
-        records, offline_reason, base_url = libgen_search_any(query)
-        if offline_reason:
-            statuses = dict(book_libraries)
-            statuses["libgen"] = LibraryStatus("libgen", False, offline_reason)
-            return _failure(offline_error(statuses))
-        if not records:
-            return _failure(f"Livro nao encontrado no libgen: {query}")
+        is_md5 = bool(re.fullmatch(r"[0-9a-fA-F]{32}", query))
 
-        pdf_records = [record for record in records if record.is_pdf]
-        if not pdf_records:
-            extensions = ", ".join(sorted({r.extension for r in records if r.extension}))
-            return _failure(f"Livro sem pdf no libgen (extensoes: {extensions}): {query}")
-        record = pdf_records[0]
-        url = libgen_file_url(base_url, record)
-        if url is None:
-            return _failure(f"Livro localizado no libgen sem link direto de arquivo: {query}")
-
-        output_path = self.file_manager.reserve_output_path(self._book_filename(record))
-        keep_file = False
-        try:
-            success, error_msg = self.downloader.download_file(url, output_path)
-            if not success:
-                return _failure(f"Livro {record.title[:60]}: {error_msg}", source="LibGen")
-            # LibGen publishes the file MD5 in its own row, so integrity needs
-            # no external metadata source.
-            digest = self._file_md5(output_path)
-            if digest != record.md5:
-                return _failure(
-                    f"conteudo_divergente: md5 {digest} do arquivo nao bate com "
-                    f"{record.md5} do libgen",
-                    source="LibGen",
+        if is_md5:
+            # index.php?req= answers a MD5 with the search form, so the record
+            # page is addressed through ads.php?md5= instead.
+            base_url = LIBGEN_BASE_URLS[0]
+            page = fetch_record_page(record_url(base_url, query))
+            if page is None or query.lower() not in page.lower():
+                statuses = dict(book_libraries)
+                statuses["libgen"] = LibraryStatus(
+                    "libgen", False, "registro nao encontrado por md5"
                 )
-            keep_file = True
-        finally:
-            self.file_manager.release_output_path(output_path, remove_file=not keep_file)
+                return _failure(
+                    f"Livro nao encontrado no libgen: {query}"
+                    if page is not None
+                    else offline_error(statuses)
+                )
+            title = ""
+            file_urls = extract_file_urls(page, base_url)
+            expected_md5 = query.lower()
+            # The gateway URL is used without its query (names carry spaces and
+            # braces); the readable title comes from the filename parameter.
+            # The extension is not read from this page: it does not carry one,
+            # and the downloader rejects anything that is not a PDF anyway.
+            name = re.search(r"[?&]filename=([^\"'&]+)", page)
+            if name:
+                title = unquote(name.group(1))
+        else:
+            records, offline_reason, base_url = libgen_search_any(query)
+            if offline_reason:
+                statuses = dict(book_libraries)
+                statuses["libgen"] = LibraryStatus("libgen", False, offline_reason)
+                return _failure(offline_error(statuses))
+            if not records:
+                return _failure(f"Livro nao encontrado no libgen: {query}")
 
-        logger.info(f"Downloaded {record.title[:60]} from LibGen ({record.md5})")
-        return DownloadResult(
-            identifier=identifier,
-            normalized_identifier=identifier,
-            success=True,
-            source="LibGen",
-            file_path=output_path,
-            file_size=os.path.getsize(output_path),
-            title=record.title or None,
-            download_url=url,
-            metadata={"md5": record.md5, "author": record.author, "year": record.year},
-            download_time=time.time() - started,
-        )
+            pdf_records = [record for record in records if record.is_pdf]
+            if not pdf_records:
+                extensions = ", ".join(sorted({r.extension for r in records if r.extension}))
+                return _failure(f"Livro sem pdf no libgen (extensoes: {extensions}): {query}")
+            record = pdf_records[0]
+            page = fetch_record_page(libgen_file_url(base_url, record) or "")
+            file_urls = extract_file_urls(page or "", base_url)
+            title = record.title
+            expected_md5 = record.md5
+
+        if not file_urls:
+            # The row exists but no plain-HTTP route can deliver the file:
+            # the index answered, so this is not an absent record.
+            return _failure(f"Livro sem rota de download http no libgen: {query}")
+
+        # Gateways flake one by one, so every route the record page offers is
+        # tried before the book is called unavailable.
+        last_error = "nenhum gateway respondeu"
+        for url in file_urls:
+            output_path = self.file_manager.reserve_output_path(
+                self._book_filename(title, expected_md5)
+            )
+            keep_file = False
+            try:
+                success, error_msg = self.downloader.download_file(url, output_path)
+                if not success:
+                    last_error = str(error_msg)
+                    continue
+                # LibGen publishes the file MD5, so integrity needs no
+                # external metadata source.
+                digest = self._file_md5(output_path)
+                if digest != expected_md5:
+                    return _failure(
+                        f"conteudo_divergente: md5 {digest} do arquivo nao bate com "
+                        f"{expected_md5} do libgen",
+                        source="LibGen",
+                    )
+                keep_file = True
+            finally:
+                self.file_manager.release_output_path(output_path, remove_file=not keep_file)
+            logger.info(f"Downloaded {title or query} from LibGen ({expected_md5})")
+            return DownloadResult(
+                identifier=identifier,
+                normalized_identifier=identifier,
+                success=True,
+                source="LibGen",
+                file_path=output_path,
+                file_size=os.path.getsize(output_path),
+                title=title or None,
+                download_url=url,
+                metadata={"md5": expected_md5},
+                download_time=time.time() - started,
+            )
+
+        return _failure(f"Livro {title or query}: {last_error}", source="LibGen")
 
     @staticmethod
     def _file_md5(path: str) -> str:
@@ -340,10 +384,11 @@ class SciHubClient:
         return digest.hexdigest()
 
     @staticmethod
-    def _book_filename(record) -> str:
-        stem = re.sub(r"[^\w\s.-]+", " ", record.title or "")
+    def _book_filename(title: str, md5: str) -> str:
+        stem = re.sub(r"[^\w\s.-]+", " ", title or "")
         stem = re.sub(r"\s+", " ", stem).strip()[:120].strip(". ")
-        return f"{stem or record.md5}.pdf"
+        stem = re.sub(r"\.pdf$", "", stem, flags=re.IGNORECASE)
+        return f"{stem or md5}.pdf"
 
     def _apply_library_gate(self) -> dict[str, LibraryStatus]:
         """Drop Sci-Hub from this run's chain when every mirror is down.
