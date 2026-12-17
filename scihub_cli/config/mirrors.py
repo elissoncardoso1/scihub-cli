@@ -23,17 +23,22 @@ class MirrorConfig:
     # the live directory at lovescihub.wordpress.com.
     # Passes both rounds: ren, ee, vg, ru, su, mk, st, al, red, box.
     # Fails both rounds: se and si (article page answers, no PDF link).
+    # Order is preference, and it is evidence-based: later the same day, after
+    # a burst of health probes, ren/ee/vg/mk answered a Cloudflare Turnstile
+    # interstitial to a plain request while ru/su still served article pages
+    # (their ALTCHA challenge is solved server-side), so the two that answered
+    # lead the tier.  Re-probe and re-order when the mirrors rotate.
     # Domains are volatile; keep this list curated.  --mirror adds one for a
     # run, and MirrorManager still validates every candidate against an
     # article-specific URL before using it, so a stale entry costs one probe
     # inside the parallel tier instead of a failed run.
     MIRROR_TIERS = {
         MirrorTier.EASY: [
+            "https://sci-hub.ru",
+            "https://sci-hub.su",
             "https://sci-hub.ren",
             "https://sci-hub.ee",
             "https://sci-hub.vg",
-            "https://sci-hub.ru",
-            "https://sci-hub.su",
             "https://sci-hub.mk",
             "https://sci-hub.st",
             "https://sci-hub.al",
