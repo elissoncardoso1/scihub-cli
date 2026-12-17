@@ -37,6 +37,19 @@ A command-line tool for batch downloading academic papers with multi-source supp
 
 ## Recent Updates
 
+### v0.7.2
+
+- Added a library gate (`scihub_cli/core/library_gate.py`): Sci-Hub, LibGen and Anna's
+  Archive are probed per run and their state rides in `download-report.json` under
+  `libraries`, so a failure can be told apart from "the sources were offline".
+- When every Sci-Hub mirror fails the article-level check, Sci-Hub is dropped from that
+  run's chain instead of being re-probed per identifier, and the item fails as
+  `fontes_offline` ("retry later") instead of looking like `registro_ausente`.
+  Anna's Archive and LibGen are different libraries (books), so they are consulted for
+  availability only and never stand in for a missing article.
+- New `scihub-cli status` command prints the three libraries' state (exit 1 when none
+  answers); `baixar_batch` now returns `fontes` with the same snapshot.
+
 ### v0.7.1
 
 - Synced upstream `Oxidane-bot/scihub-cli` v0.6.0–v0.6.2: Lexbor HTML parsing, `--resume`,
@@ -567,6 +580,14 @@ and the next source is tried. Use `--mirror https://...` to supply one extra
 mirror for a run (mutually exclusive with `--no-scihub`, which disables this
 source entirely), `--only-scihub` to skip the open-access sources entirely, and
 `SCIHUB_MIRROR_PROBE_DOI` to choose a different probe DOI.
+
+`scihub-cli status` probes Sci-Hub, LibGen and Anna's Archive together and
+prints one line per library (exit 1 when none answers). The same snapshot is
+stored in `download-report.json` under `libraries`, and an item whose own
+sources are all offline fails as `fontes_offline` — retry later — instead of
+looking like `registro_ausente`. LibGen and Anna's Archive are consulted for
+availability only: they are different libraries and never stand in for a
+missing article.
 
 ### Examples
 

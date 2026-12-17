@@ -37,6 +37,14 @@ from .core.identifier_classifier import (
     should_fast_fail_url,
     should_retry_sources_after_download_failure,
 )
+from .core.library_gate import (
+    UNPROBED_LIBRARIES,
+    LibraryStatus,
+    offline_error,
+    probe_annas,
+    probe_libgen,
+    probe_scihub,
+)
 from .core.mirror_manager import MirrorManager
 from .core.parser import ContentParser
 from .core.resume import ResumeCache
@@ -133,6 +141,7 @@ class SciHubClient:
         self.academic_only = academic_only
         self.resume_cache = ResumeCache(self.output_dir) if resume else None
         self._pii_doi_cache: dict[str, str | None] = {}
+        self._library_gate: dict[str, LibraryStatus] | None = None
 
         # Dependency injection with defaults
         self.mirror_manager = mirror_manager or MirrorManager(mirrors, self.timeout)
@@ -205,6 +214,43 @@ class SciHubClient:
         else:
             self.source_manager = source_manager
 
+    @property
+    def library_gate(self) -> dict[str, LibraryStatus]:
+        """Availability of each library, re-read from the mirror manager.
+
+        Sci-Hub costs nothing to read (the manager already probed it), and it is
+        re-read every time because a run discovers the mirrors are down only
+        after the chain has tried.  Anna's Archive and LibGen — different
+        libraries, consulted for availability only — are probed the first time
+        Sci-Hub is confirmed offline, and never stand in for a missing article.
+        """
+        statuses = dict(self._library_gate) if self._library_gate else {}
+        statuses["sci-hub"] = probe_scihub(self.mirror_manager)
+        if statuses["sci-hub"].online is False:
+            if "libgen" not in statuses or statuses["libgen"].online is None:
+                statuses["libgen"] = probe_libgen()
+            if "annas" not in statuses or statuses["annas"].online is None:
+                statuses["annas"] = probe_annas()
+        else:
+            # Stable three-key snapshot without spending requests on libraries
+            # the article path never consults; `scihub-cli status` probes them.
+            statuses.setdefault("libgen", UNPROBED_LIBRARIES["libgen"])
+            statuses.setdefault("annas", UNPROBED_LIBRARIES["annas"])
+        self._library_gate = statuses
+        return statuses
+
+    def _apply_library_gate(self) -> dict[str, LibraryStatus]:
+        """Drop Sci-Hub from this run's chain when every mirror is down.
+
+        Probing dead mirrors once per identifier would only restate the same
+        answer, so the gate decides once and the failure text explains it.
+        """
+        statuses = self.library_gate
+        if statuses["sci-hub"].online is False:
+            self.source_manager.sources.pop("Sci-Hub", None)
+            logger.warning(offline_error(statuses))
+        return statuses
+
     def download_paper(
         self, identifier: str, progress_callback: ProgressCallback | None = None
     ) -> DownloadResult:
@@ -261,6 +307,7 @@ class SciHubClient:
                         md_error=md_error,
                     )
 
+            self._apply_library_gate()
             return self._download_single_paper(
                 identifier=identifier,
                 normalized_identifier=doi,
@@ -338,6 +385,13 @@ class SciHubClient:
         )
 
         if not download_url:
+            gate = self.library_gate
+            # When the article library is unreachable, "not found" cannot be
+            # claimed: only an online library may answer that an item is absent.
+            if gate["sci-hub"].online is False and not normalized_identifier.startswith("http"):
+                error = offline_error(gate)
+                logger.warning(error)
+                return _failure(error)
             error = f"Could not find PDF URL for {normalized_identifier} from any source"
             logger.error(error)
             return _failure(error)
@@ -1051,6 +1105,7 @@ class SciHubClient:
         """Download papers from a file containing DOIs or URLs."""
         parallel = parallel or settings.parallel
         parallel = max(1, parallel)
+        self._apply_library_gate()
 
         # Parse in a generator so the file itself is never materialized. Cache
         # repeated lines/identifiers: corpora often contain duplicate records,

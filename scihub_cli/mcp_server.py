@@ -53,8 +53,11 @@ def _split_dois(dois: str) -> list[str]:
 
 
 # Falha -> classe que o agente usa para decidir o próximo passo.
-# Ordem importa: a classe mais específica vem primeiro.
+# Ordem importa: a classe mais específica vem primeiro.  "fontes offline" abre
+# a lista porque só uma biblioteca fora do ar autoriza desistir do item — e ela
+# manda o agente repetir mais tarde em vez de tratar como registro ausente.
 _CLASSES = (
+    ("fontes offline", "fontes_offline"),
     ("conteudo_divergente", "conteudo_divergente"),
     ("placeholder brochure", "registro_ausente"),
     ("all sources failed", "fonte_sem_pdf"),
@@ -103,6 +106,9 @@ def _baixar_batch_estruturado(res: dict, dois: list[str], outdir: str, only_scih
             classe = "indisponivel_oa"
         falhas[r.get("identifier")] = classe
     saida["falhas"] = falhas
+    # Estado das bibliotecas no momento da rodada: permite distinguir "não
+    # existe" de "fonte fora do ar" sem reexecutar a checagem.
+    saida["fontes"] = payload.get("libraries")
     saida["report"] = report
     return saida
 
@@ -193,9 +199,12 @@ def baixar_batch(dois: str, outdir: str, only_scihub: bool = False, timeout_s: i
     Limite por chamada: 25-30 DOIs e timeout_s<=240 (hosts MCP cortam em 300s;
     acima disso a chamada é derrubada e o processo continua órfão).
     Retorno JSON: {"exit_code", "obtidos": [...], "falhas": {doi: classe},
-    "report": ..., "outdir"}. Classes: indisponivel_oa (a cadeia completa já
+    "report": ..., "outdir", "fontes": {biblioteca: {online, detail}}}.
+    Classes: indisponivel_oa (a cadeia completa já
     esgotou as fontes sancionadas — NÃO repita a chamada; use repositório ou
-    acesso manual), fonte_sem_pdf (só com only_scihub=true — refaça com a
+    acesso manual), fontes_offline (espelhos/bibliotecas fora do artigo —
+    repita mais tarde; libgen e annas são bibliotecas de livros e não
+    substituem o artigo), fonte_sem_pdf (só com only_scihub=true — refaça com a
     cadeia completa), gate_403 (publisher bloqueou — rota de repositório/OA),
     registro_ausente, timeout, conteudo_divergente, resposta_nao_pdf, erro.
     Com falhas, rechame com fallback_navegador; confira os arquivos com

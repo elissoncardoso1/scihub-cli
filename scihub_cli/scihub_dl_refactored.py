@@ -59,11 +59,17 @@ def _result_to_dict(result: DownloadResult) -> dict:
     }
 
 
-def _write_report(results: list[DownloadResult], output_dir: str) -> str:
+def _write_report(
+    results: list[DownloadResult],
+    output_dir: str,
+    libraries: dict | None = None,
+) -> str:
     """Persist the per-DOI outcome of a run.
 
     Always written (also on full success): MCP tools and agents read this file
-    to build a structured result instead of parsing the human log.
+    to build a structured result instead of parsing the human log.  ``libraries``
+    records which libraries answered the gate, so a failure can be told apart
+    from "the sources were offline".
     """
     download_success_count = md_attempted_count = md_success_count = md_failure_count = 0
     for result in results:
@@ -87,6 +93,8 @@ def _write_report(results: list[DownloadResult], output_dir: str) -> str:
             "md_failures": md_failure_count,
         },
     }
+    if libraries:
+        payload["libraries"] = {name: status.as_dict() for name, status in libraries.items()}
     result_encoder = json.JSONEncoder(ensure_ascii=False)
     temp_path = None
     try:
@@ -156,12 +164,31 @@ def _parse_mirror_argument(value: str | None) -> list[str] | None:
     return mirrors or None
 
 
+def _status_command() -> int:
+    """Probe every library and print whether it is online.
+
+    Exit code 1 means no library answered, which is the state where no download
+    can be attempted at all.
+    """
+    from .core.library_gate import check_libraries, status_label
+    from .core.mirror_manager import MirrorManager
+
+    statuses = check_libraries(MirrorManager())
+    width = max(len(name) for name in statuses)
+    for name, status in statuses.items():
+        print(f"{name.ljust(width)}  {status_label(status.online).upper():<7}  {status.detail}")
+    return 0 if any(status.online is True for status in statuses.values()) else 1
+
+
 def main():
     """Main entry point for the script."""
     if len(sys.argv) > 1 and sys.argv[1] == "skill":
         from .skill_installer import main as skill_main
 
         return skill_main(sys.argv[2:])
+
+    if len(sys.argv) > 1 and sys.argv[1] == "status":
+        return _status_command()
 
     parser = argparse.ArgumentParser(
         prog="scihub-cli",
@@ -349,7 +376,11 @@ def main():
                     md_failures = True
                 logger.warning("  - %s: %s", result.identifier, result.md_error or "Unknown error")
 
-        report_path = _write_report(results, args.output)
+        report_path = _write_report(
+            results,
+            args.output,
+            libraries=getattr(client, "library_gate", None),
+        )
         if failures:
             logger.warning(f"Failure report saved to: {report_path}")
         else:

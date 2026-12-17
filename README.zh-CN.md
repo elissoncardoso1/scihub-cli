@@ -37,6 +37,17 @@
 
 ## 最近更新
 
+### v0.7.2
+
+- 新增文献库闸门（`scihub_cli/core/library_gate.py`）：每次运行探测 Sci-Hub、LibGen 与
+  Anna's Archive 的可用性，并把结果写入 `download-report.json` 的 `libraries` 字段，
+  从而区分「查无此文」与「来源离线」。
+- 当所有 Sci-Hub 镜像都未通过论文级检查时，本次运行直接把 Sci-Hub 移出链路（不再逐条重探），
+  该条目以 `fontes_offline`（稍后重试）失败，而不是看起来像 `registro_ausente`。
+  Anna's Archive 与 LibGen 是不同的图书馆（藏书），只用于可用性检查，绝不替代缺失的文章。
+- 新增 `scihub-cli status` 命令打印三个图书馆的状态（全部离线时退出码为 1）；
+  `baixar_batch` 现在返回同一份快照 `fontes`。
+
 ### v0.7.1
 
 - 同步上游 `Oxidane-bot/scihub-cli` v0.6.0–v0.6.2：Lexbor HTML 解析、`--resume`、`sci.bban.top` 的按 URL Referer 追踪、Cloudflare Turnstile 拦截页识别、`scihub_verified=1` Cookie、备用开放获取副本、PMC Open Data，以及斜杠 DOI 镜像默认值（`SCIHUB_DOI_URL_STYLE=at` 可恢复旧的 `@` 形式）
@@ -335,6 +346,12 @@ HTTP 200 不能证明可用，因此每个镜像都会经过论文级检查（�
 可为本轮额外指定镜像（与 `--no-scihub` 互斥，后者关闭该来源及其镜像检查），
 `--only-scihub` 可完全跳过开放获取来源；必要时可用 `SCIHUB_MIRROR_PROBE_DOI`
 指定用于健康检查的 DOI。
+
+`scihub-cli status` 会同时探测 Sci-Hub、LibGen 与 Anna's Archive 并逐行打印
+（全部离线时退出码为 1）。同一份快照以 `libraries` 写入 `download-report.json`；
+当条目自身的来源全部离线时，该条目以 `fontes_offline`（稍后重试）失败，
+而不会被当成 `registro_ausente`。LibGen 与 Anna's Archive 仅用于可用性检查：
+它们是不同的图书馆，绝不替代缺失的文章。
 
 ### 命令行选项
 

@@ -54,6 +54,26 @@ class MirrorManager:
         # Failed mirror blacklist (mirror_url -> failure_time)
         self._failed_mirrors: dict[str, float] = {}
         self._blacklist_duration: int = 300  # 5 minutes cooldown
+        # When every candidate fails, remember it: mirrors rotate slowly enough
+        # that re-probing them once per identifier only restates the same
+        # answer, and the library gate reads this instead of making requests.
+        self._all_down_until: float | None = None
+        self._all_down_duration: int = 60
+
+    @property
+    def cached_mirror(self) -> str | None:
+        """Mirror proven healthy by the last probe, if any."""
+        return self._cached_mirror
+
+    @property
+    def all_mirrors_down(self) -> bool:
+        """True while a total failure is remembered (see ``_all_down_duration``)."""
+        if self._all_down_until is None:
+            return False
+        if time.time() >= self._all_down_until:
+            self._all_down_until = None
+            return False
+        return True
 
     def get_working_mirror(self, force_refresh: bool = False) -> str:
         """
@@ -70,13 +90,22 @@ class MirrorManager:
             logger.debug(f"Using cached mirror: {self._cached_mirror}")
             return self._cached_mirror
 
+        if not force_refresh and self.all_mirrors_down:
+            # Recorded total failure: say so without touching the network.
+            raise Exception("All mirrors are unavailable (remembered total failure)")
+
         # Cache miss or expired - find working mirror
         logger.info("Finding working mirror...")
-        mirror = self._find_working_mirror()
+        try:
+            mirror = self._find_working_mirror()
+        except Exception:
+            self._all_down_until = time.time() + self._all_down_duration
+            raise
 
         # Cache the result
         self._cached_mirror = mirror
         self._cache_time = time.time()
+        self._all_down_until = None
         logger.info(f"Cached mirror for {self._cache_duration}s: {mirror}")
 
         return mirror
